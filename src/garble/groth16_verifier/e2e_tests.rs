@@ -7,9 +7,11 @@ use std::{
     sync::OnceLock,
 };
 
-use ark_bn254::{Bn254, Fq, Fq2, Fq12, Fr, G1Affine, G2Affine, g2};
+use ark_bls12_381::{
+    Bls12_381, Fq, Fq2, Fq12, Fr, G1Affine, G1Projective, G2Affine, G2Projective, g2,
+};
 use ark_ec::{
-    AffineRepr, CurveGroup, scalar_mul::glv::GLVConfig, short_weierstrass::SWCurveConfig,
+    AffineRepr, CurveConfig, CurveGroup, scalar_mul::glv::GLVConfig, short_weierstrass::Affine,
 };
 use ark_ff::{BigInt, BigInteger, Field, PrimeField, Zero};
 use ark_groth16::{Groth16, Proof};
@@ -26,10 +28,12 @@ use ark_std::{
 use super::*;
 use crate::{
     garble::bivariate::Monomial,
-    garble::field_mac_to_ec_mac::{apply_doubling_pad, label_digest},
+    garble::field_mac_to_ec_mac::{
+        DOUBLING_CIPHERTEXT_LEN, DOUBLING_SECRET_BYTES, apply_doubling_pad, label_digest,
+    },
     garble::keys::{a_ec_mac_key, b_mac_key},
     mac::endo::{Endo, EndoMacKey, PSqModR},
-    utils::error::InputError,
+    utils::{error::InputError, group::get_curve_point_not_in_g2},
 };
 
 const SEED: u64 = 7;
@@ -75,7 +79,7 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         let mut rng = StdRng::seed_from_u64(SEED);
         let (pk, vk) =
-            Groth16::<Bn254>::circuit_specific_setup(Multiply { a: None, b: None }, &mut rng)
+            Groth16::<Bls12_381>::circuit_specific_setup(Multiply { a: None, b: None }, &mut rng)
                 .unwrap();
         let mut prove = |a: u64, b: u64| {
             let (a, b) = (Fr::from(a), Fr::from(b));
@@ -83,8 +87,8 @@ fn fixture() -> &'static Fixture {
                 a: Some(a),
                 b: Some(b),
             };
-            let proof = Groth16::<Bn254>::prove(&pk, circuit, &mut rng).unwrap();
-            assert!(Groth16::<Bn254>::verify(&vk, &[a * b], &proof).unwrap());
+            let proof = Groth16::<Bls12_381>::prove(&pk, circuit, &mut rng).unwrap();
+            assert!(Groth16::<Bls12_381>::verify(&vk, &[a * b], &proof).unwrap());
             proof_input(&proof, [a * b])
         };
         let proof = prove(3, 11);
@@ -108,7 +112,7 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-fn proof_input<const N: usize>(proof: &Proof<Bn254>, x: [Fr; N]) -> Input<N> {
+fn proof_input<const N: usize>(proof: &Proof<Bls12_381>, x: [Fr; N]) -> Input<N> {
     Input {
         A: proof.a.into(),
         B: proof.b.into(),
@@ -142,7 +146,7 @@ fn garbler_keys<const N: usize>(seed: u64) -> GarblerKeys {
     let c = ddh
         .phis
         .iter()
-        .map(|phi| EndoMacKeyG1::random_from_phi(&mut rng, &phi.clone().into()))
+        .map(|&phi| EndoMacKeyG1::random_from_phi(&mut rng, &phi.into()))
         .collect();
     GarblerKeys {
         a,
@@ -195,14 +199,11 @@ fn assert_replayed_keys<const N: usize>(
     for (mac, key) in a_mac.iter().zip(&keys.a) {
         assert!(**mac == *key.encode(&A));
     }
-    // Compact conversions recover y by a square root, so only up to sign.
     for (mac, key) in b_mac.iter().zip(&keys.b) {
-        let expected = *key.encode(&B);
-        assert!(**mac == expected || **mac == -expected);
+        assert!(**mac == *key.encode(&B));
     }
     for (mac, key) in c_mac.iter().zip(&keys.c) {
-        let expected = *key.encode(&C);
-        assert!(**mac == expected || **mac == -expected);
+        assert!(**mac == *key.encode(&C));
     }
 }
 
@@ -218,14 +219,7 @@ fn doubling_inputs<G: GLVConfig + PSqModR>(
 ) -> Vec<(usize, Affine<G>)> {
     keys.iter()
         .enumerate()
-        .filter_map(|(replica, key)| {
-            EndoScalar::<G>::iter()
-                .into_iter()
-                .take(6)
-                .map(|inverse| inverse.endo(key.k))
-                .find(|point| key.phi.endo(*point) == key.k)
-                .map(|point| (replica, point))
-        })
+        .filter_map(|(replica, key)| key.phi.inverse().map(|inv| (replica, inv.endo(key.k))))
         .collect()
 }
 
@@ -316,18 +310,6 @@ fn with_c<const N: usize>(input: &Input<N>, C: G1Affine) -> Input<N> {
     Input {
         C: C.into(),
         ..*input
-    }
-}
-
-fn off_subgroup_twist_point(rng: &mut StdRng) -> G2Affine {
-    loop {
-        let x = Fq2::rand(rng);
-        if let Some(y) = (x.square() * x + g2::Config::COEFF_B).sqrt() {
-            let point = G2Affine::new_unchecked(x, y);
-            if !point.mul_bigint(Fr::MODULUS).is_zero() {
-                return point;
-            }
-        }
     }
 }
 
@@ -450,12 +432,138 @@ fn malformed_proofs_reveal_secret() {
         ("C = identity", with_c(&f.proof, G1Affine::identity())),
         (
             "B outside G2",
-            with_b(&f.proof, off_subgroup_twist_point(&mut rng)),
+            with_b(&f.proof, get_curve_point_not_in_g2(&mut rng)),
         ),
     ] {
         cases.push((name, input));
     }
     assert_reveal(cases);
+}
+
+/// On BLS12-381, both G1 (cofactor `3 * m^2` with `11 | m`) and G2 (cofactor
+/// divisible by `13^2 * 23^2`) have non-trivial cofactors. Any point outside
+/// its prime-order subgroup—pure torsion or shifted from a valid proof—must
+/// reveal the secret.
+#[test]
+fn off_subgroup_points_reveal_secret() {
+    use num_bigint::BigUint;
+
+    let f = fixture();
+    let mut rng = StdRng::seed_from_u64(101);
+    let (A, B, C): (G1Affine, G2Affine, G1Affine) =
+        (f.proof.A.into(), f.proof.B.into(), f.proof.C.into());
+
+    let t3_pos = G1Affine::new_unchecked(Fq::ZERO, Fq::from(2u64));
+    let t3_neg = G1Affine::new_unchecked(Fq::ZERO, -Fq::from(2u64));
+
+    let pm = loop {
+        let x = Fq::rand(&mut rng);
+        if let Some(p) = G1Affine::get_point_from_x_unchecked(x, false) {
+            let r_p = p.mul_bigint(Fr::MODULUS);
+            let q = (r_p.double() + r_p).into_affine();
+            if !q.is_zero() {
+                break q;
+            }
+        }
+    };
+
+    const M_DIV_11: u64 = 10_177 * 859_267 * 52_437_899;
+    let p11 = loop {
+        let x = Fq::rand(&mut rng);
+        if let Some(p) = G1Affine::get_point_from_x_unchecked(x, false) {
+            let r_p = p.mul_bigint(Fr::MODULUS);
+            let q = (r_p.double() + r_p).into_affine();
+            let q11 = q.mul_bigint(BigInt::<1>::from(M_DIV_11)).into_affine();
+            if !q11.is_zero() {
+                assert!(q11.mul_bigint(BigInt::<1>::from(11u64)).is_zero());
+                break q11;
+            }
+        }
+    };
+
+    let g2_cofactor = BigUint::from_slice(
+        &g2::Config::COFACTOR
+            .iter()
+            .flat_map(|&limb| [limb as u32, (limb >> 32) as u32])
+            .collect::<Vec<u32>>(),
+    );
+    let mut g2_torsion = |prime: u64| {
+        let prime_sq = prime * prime;
+        assert_eq!(&g2_cofactor % prime_sq, BigUint::from(0u32));
+        let factor = (&g2_cofactor / prime_sq).to_u64_digits();
+        loop {
+            let q = get_curve_point_not_in_g2(&mut rng)
+                .mul_bigint(Fr::MODULUS)
+                .into_affine()
+                .mul_bigint(&factor)
+                .into_affine();
+            if !q.is_zero() {
+                assert!(q.mul_bigint(BigInt::<1>::from(prime)).is_zero());
+                return q;
+            }
+        }
+    };
+    let b13 = g2_torsion(13);
+    let b23 = g2_torsion(23);
+
+    assert_reveal(vec![
+        ("A = (0, 2)", with_a(&f.proof, t3_pos)),
+        ("A = (0, -2)", with_a(&f.proof, t3_neg)),
+        (
+            "A + (0, 2)",
+            with_a(&f.proof, (G1Projective::from(A) + t3_pos).into_affine()),
+        ),
+        ("A = P_m", with_a(&f.proof, pm)),
+        ("A = P_11", with_a(&f.proof, p11)),
+        (
+            "A + P_m",
+            with_a(&f.proof, (G1Projective::from(A) + pm).into_affine()),
+        ),
+        (
+            "A + P_11",
+            with_a(&f.proof, (G1Projective::from(A) + p11).into_affine()),
+        ),
+        (
+            "A + (0, 2) + P_m",
+            with_a(
+                &f.proof,
+                (G1Projective::from(A) + t3_pos + pm).into_affine(),
+            ),
+        ),
+        ("C = (0, 2)", with_c(&f.proof, t3_pos)),
+        ("C = (0, -2)", with_c(&f.proof, t3_neg)),
+        (
+            "C + (0, -2)",
+            with_c(&f.proof, (G1Projective::from(C) + t3_neg).into_affine()),
+        ),
+        ("C = P_m", with_c(&f.proof, pm)),
+        ("C = P_11", with_c(&f.proof, p11)),
+        (
+            "C + P_m",
+            with_c(&f.proof, (G1Projective::from(C) + pm).into_affine()),
+        ),
+        (
+            "C + P_11",
+            with_c(&f.proof, (G1Projective::from(C) + p11).into_affine()),
+        ),
+        (
+            "C + (0, -2) + P_m",
+            with_c(
+                &f.proof,
+                (G1Projective::from(C) + t3_neg + pm).into_affine(),
+            ),
+        ),
+        ("B = P_13", with_b(&f.proof, b13)),
+        (
+            "B + P_13",
+            with_b(&f.proof, (G2Projective::from(B) + b13).into_affine()),
+        ),
+        ("B = P_23", with_b(&f.proof, b23)),
+        (
+            "B + P_23",
+            with_b(&f.proof, (G2Projective::from(B) + b23).into_affine()),
+        ),
+    ]);
 }
 
 /// A garbler who knows a mask K can submit P with phi(P) = +-K, which hits
@@ -467,7 +575,7 @@ fn exceptional_proofs_reveal_secret() {
     let a = doubling_input(&f.keys.a);
     let b = doubling_input(&f.keys.b);
     let c = doubling_input(&f.keys.c);
-    assert!(!b.is_in_correct_subgroup_assuming_on_curve());
+    assert!(b.is_in_correct_subgroup_assuming_on_curve());
 
     assert_reveal(vec![
         ("A doubling", with_a(&f.proof, a)),
@@ -505,9 +613,8 @@ fn exceptional_proofs_at_later_replicas_reveal_secret() {
     );
 }
 
-/// C cancellation makes both signs of C match at one replica, which loses it,
-/// and the checksum can repair only one lost replica. Exceptional A or B
-/// inputs aimed at a second replica must still reveal the secret.
+/// C cancellation yields the identity MAC at one replica. Combining it with
+/// exceptional A or B inputs at another replica must still reveal the secret.
 #[test]
 fn c_cancellation_with_a_second_exceptional_replica_reveals_secret() {
     let f = fixture();
@@ -538,8 +645,8 @@ fn c_cancellation_with_a_second_exceptional_replica_reveals_secret() {
 }
 
 /// A doubling ciphertext decrypts to a canonical plaintext under the labels
-/// of a non-doubling input with probability 2^-130.4. A garbler grinding
-/// invalid proofs against its own honest table finds one after about 2^123
+/// of a non-doubling input with probability 2^-131.3. A garbler grinding
+/// invalid proofs against its own honest table finds one after about 2^124
 /// tries; the ciphertext planted here stands in for that one. It must not
 /// replace the secret.
 #[test]
@@ -550,8 +657,10 @@ fn doubling_ciphertext_opens_only_at_doubling_input() {
     let input_mac = f.garbling.input_mac_key.encode(&invalid);
 
     let decoy = Fq::from(7u64);
-    let mut ciphertext = [0; 48];
-    decoy.serialize_compressed(&mut ciphertext[..32]).unwrap();
+    let mut ciphertext = [0; DOUBLING_CIPHERTEXT_LEN];
+    decoy
+        .serialize_compressed(&mut ciphertext[..DOUBLING_SECRET_BYTES])
+        .unwrap();
     apply_doubling_pad(&mut ciphertext, &label_digest(&input_mac.C), 0);
     let mut table = deserialize(&serialize(&f.garbling.table));
     table.c_ec_mac.doubling[0] = ciphertext;
@@ -622,20 +731,23 @@ impl<const K: usize> ConstraintSynthesizer<Fr> for Multiples<K> {
     }
 }
 
-type ProofWithInputs<const K: usize> = (Proof<Bn254>, [Fr; K]);
+type ProofWithInputs<const K: usize> = (Proof<Bls12_381>, [Fr; K]);
 
 /// A `Multiples<K>` verifying key, and a proof with its public inputs for each a.
 fn multiples<const K: usize, const P: usize>(
     rng: &mut StdRng,
     a: [u64; P],
-) -> (ark_groth16::VerifyingKey<Bn254>, [ProofWithInputs<K>; P]) {
+) -> (
+    ark_groth16::VerifyingKey<Bls12_381>,
+    [ProofWithInputs<K>; P],
+) {
     let (pk, vk) =
-        Groth16::<Bn254>::circuit_specific_setup(Multiples::<K> { a: None }, rng).unwrap();
+        Groth16::<Bls12_381>::circuit_specific_setup(Multiples::<K> { a: None }, rng).unwrap();
     let proofs = a.map(|a| {
         let a = Fr::from(a);
-        let proof = Groth16::<Bn254>::prove(&pk, Multiples::<K> { a: Some(a) }, rng).unwrap();
+        let proof = Groth16::<Bls12_381>::prove(&pk, Multiples::<K> { a: Some(a) }, rng).unwrap();
         let inputs = std::array::from_fn(|i| a * Fr::from(i as u64 + 1));
-        assert!(Groth16::<Bn254>::verify(&vk, &inputs, &proof).unwrap());
+        assert!(Groth16::<Bls12_381>::verify(&vk, &inputs, &proof).unwrap());
         (proof, inputs)
     });
     (vk, proofs)
@@ -644,21 +756,21 @@ fn multiples<const K: usize, const P: usize>(
 fn mul_add_setup(
     rng: &mut StdRng,
 ) -> (
-    ark_groth16::ProvingKey<Bn254>,
-    ark_groth16::VerifyingKey<Bn254>,
+    ark_groth16::ProvingKey<Bls12_381>,
+    ark_groth16::VerifyingKey<Bls12_381>,
 ) {
-    Groth16::<Bn254>::circuit_specific_setup(MulAdd { a: None, b: None }, rng).unwrap()
+    Groth16::<Bls12_381>::circuit_specific_setup(MulAdd { a: None, b: None }, rng).unwrap()
 }
 
 /// A proof of a * b = x1, a + b = x2, and its public inputs.
 fn mul_add_proof(
-    pk: &ark_groth16::ProvingKey<Bn254>,
+    pk: &ark_groth16::ProvingKey<Bls12_381>,
     rng: &mut StdRng,
     a: u64,
     b: u64,
-) -> (Proof<Bn254>, [Fr; 2]) {
+) -> (Proof<Bls12_381>, [Fr; 2]) {
     let (a, b) = (Fr::from(a), Fr::from(b));
-    let proof = Groth16::<Bn254>::prove(
+    let proof = Groth16::<Bls12_381>::prove(
         pk,
         MulAdd {
             a: Some(a),
@@ -744,7 +856,7 @@ fn zero_garbled_inputs_reveal_on_bad_proofs() {
             ),
             (
                 "B outside G2",
-                with_b(&proof, off_subgroup_twist_point(&mut rng)),
+                with_b(&proof, get_curve_point_not_in_g2(&mut rng)),
             ),
             ("A doubling", with_a(&proof, a)),
             ("B cancellation", with_b(&proof, -b)),
@@ -757,9 +869,10 @@ fn zero_garbled_inputs_reveal_on_bad_proofs() {
 fn circuit_without_public_inputs() {
     let mut rng = StdRng::seed_from_u64(SEED);
     let (pk, vk) =
-        Groth16::<Bn254>::circuit_specific_setup(Idempotent { a: None }, &mut rng).unwrap();
+        Groth16::<Bls12_381>::circuit_specific_setup(Idempotent { a: None }, &mut rng).unwrap();
     assert_eq!(vk.gamma_abc_g1.len(), 1);
-    let proof = Groth16::<Bn254>::prove(&pk, Idempotent { a: Some(Fr::ONE) }, &mut rng).unwrap();
+    let proof =
+        Groth16::<Bls12_381>::prove(&pk, Idempotent { a: Some(Fr::ONE) }, &mut rng).unwrap();
     let proof = proof_input(&proof, []);
     let verifier_key = VerifierKey::<0>::from_groth16(&vk, &[]).unwrap();
     let garbling = garble_with(SEED, &verifier_key);
@@ -829,7 +942,7 @@ fn several_garbled_inputs() {
     // x_i = r encodes the zero proof's own input, so the pairing accepts it.
     let zero_bits = InputBits::from(&zero_proof);
     for i in 0..3 {
-        let bits = with_component(&zero_bits, POINT_COMPONENTS + i, Fr::MODULUS);
+        let bits = with_input_component(&zero_bits, i, Fr::MODULUS);
         let output = evaluate_raw(
             &verifier_key,
             &garbling.table,
@@ -945,14 +1058,24 @@ fn from_groth16_rejects_mismatched_inputs() {
     );
 }
 
-fn with_component<const N: usize>(
+fn with_point_component<const N: usize>(
+    bits: &InputBits<N>,
+    index: usize,
+    value: BigInt<6>,
+) -> InputBits<N> {
+    let mut raw = bits.bits().to_vec();
+    raw[index * FQ_BITS..(index + 1) * FQ_BITS].copy_from_slice(&value.to_bits_le()[..FQ_BITS]);
+    InputBits::new(raw).unwrap()
+}
+
+fn with_input_component<const N: usize>(
     bits: &InputBits<N>,
     index: usize,
     value: BigInt<4>,
 ) -> InputBits<N> {
     let mut raw = bits.bits().to_vec();
-    raw[index * COMPONENT_BITS..(index + 1) * COMPONENT_BITS]
-        .copy_from_slice(&value.to_bits_le()[..COMPONENT_BITS]);
+    let start = POINT_COMPONENTS * FQ_BITS + index * FR_BITS;
+    raw[start..start + FR_BITS].copy_from_slice(&value.to_bits_le()[..FR_BITS]);
     InputBits::new(raw).unwrap()
 }
 
@@ -978,30 +1101,31 @@ fn evaluate_raw<const N: usize>(
 fn non_canonical_bits_reveal_secret() {
     let f = fixture();
     let valid = InputBits::from(&f.proof);
-    let names = [
-        "A.x", "A.y", "B.x.c0", "B.x.c1", "B.y.c0", "B.y.c1", "C.x", "C.y", "x",
+    let point_names = [
+        "A.x", "A.y", "B.x.c0", "B.x.c1", "B.y.c0", "B.y.c1", "C.x", "C.y",
     ];
     let mut failures = Vec::new();
     let mut shifted_cases = 0;
-    for (index, name) in names.into_iter().enumerate() {
-        let modulus = if index < 8 { Fq::MODULUS } else { Fr::MODULUS };
+
+    for (index, name) in point_names.into_iter().enumerate() {
+        let modulus = Fq::MODULUS;
         let mut plus_one = modulus;
         plus_one.add_with_carry(&BigInt::one());
         let mut values = vec![
             ("modulus", modulus),
             ("modulus + 1", plus_one),
-            ("2^254 - 1", BigInt::from_bits_le(&[true; COMPONENT_BITS])),
+            ("2^381 - 1", BigInt::<6>::from_bits_le(&[true; FQ_BITS])),
         ];
-        let component = &valid.bits()[index * COMPONENT_BITS..(index + 1) * COMPONENT_BITS];
-        let mut shifted = BigInt::<4>::from_bits_le(component);
+        let component = valid.point_component(index);
+        let mut shifted = BigInt::<6>::from_bits_le(component);
         shifted.add_with_carry(&modulus);
-        if shifted.num_bits() as usize <= COMPONENT_BITS {
+        if shifted.num_bits() as usize <= FQ_BITS {
             values.push(("valid value + modulus", shifted));
             shifted_cases += 1;
         }
 
         for (value_name, value) in values {
-            let bits = with_component(&valid, index, value);
+            let bits = with_point_component(&valid, index, value);
             let g = &f.garbling;
             match evaluate_raw(&f.verifier_key, &g.table, &g.input_mac_key, &bits) {
                 Ok(Some(output)) if output == g.secret => {}
@@ -1009,6 +1133,34 @@ fn non_canonical_bits_reveal_secret() {
             }
         }
     }
+
+    {
+        let modulus = Fr::MODULUS;
+        let mut plus_one = modulus;
+        plus_one.add_with_carry(&BigInt::one());
+        let mut values = vec![
+            ("modulus", modulus),
+            ("modulus + 1", plus_one),
+            ("2^255 - 1", BigInt::<4>::from_bits_le(&[true; FR_BITS])),
+        ];
+        let component = valid.input_component(0);
+        let mut shifted = BigInt::<4>::from_bits_le(component);
+        shifted.add_with_carry(&modulus);
+        if shifted.num_bits() as usize <= FR_BITS {
+            values.push(("valid value + modulus", shifted));
+            shifted_cases += 1;
+        }
+
+        for (value_name, value) in values {
+            let bits = with_input_component(&valid, 0, value);
+            let g = &f.garbling;
+            match evaluate_raw(&f.verifier_key, &g.table, &g.input_mac_key, &bits) {
+                Ok(Some(output)) if output == g.secret => {}
+                output => failures.push(format!("x = {value_name}: {output:?}")),
+            }
+        }
+    }
+
     assert!(failures.is_empty(), "secret not revealed: {failures:#?}");
     assert!(shifted_cases > 0);
 }
@@ -1033,19 +1185,19 @@ fn labels_from_pairs_match_encoding() {
         None
     );
 
-    assert_eq!(InputBits::<0>::LEN, 2032);
+    assert_eq!(InputBits::<0>::LEN, 3048);
     assert_eq!(
         InputBits::<1>::new(vec![false; 3]),
         Err(InputError::BitCount {
-            expected: 2286,
+            expected: 3303,
             actual: 3
         })
     );
     assert_eq!(
         InputMac::<1>::from_labels(&labels[1..]),
         Err(InputError::LabelCount {
-            expected: 2286,
-            actual: 2285
+            expected: 3303,
+            actual: 3302
         })
     );
 }
@@ -1090,7 +1242,7 @@ fn non_canonical_bits_without_garbled_inputs() {
     for index in 0..8 {
         let mut plus_one = Fq::MODULUS;
         plus_one.add_with_carry(&BigInt::one());
-        let bits = with_component(&valid, index, plus_one);
+        let bits = with_point_component(&valid, index, plus_one);
         assert_eq!(evaluate(&bits), Some(secret));
     }
 }
@@ -1124,12 +1276,15 @@ fn malformed_tables_are_rejected() {
     }
 
     type Mutation = (&'static str, Rejected, fn(&mut Table));
-    let mutations: [Mutation; 9] = [
+    let mutations: [Mutation; 10] = [
         ("C converter replica dropped", Decoding, |t| {
             t.c_ec_mac.x.pop();
         }),
-        ("Y tables on a compact converter", Decoding, |t| {
-            t.b_ec_mac.y = Some(Vec::new().into())
+        ("Y tables emptied", Decoding, |t| {
+            t.b_ec_mac.y = Vec::new().into()
+        }),
+        ("3-torsion replica dropped", Decoding, |t| {
+            t.input_validity.a.three_torsion.replicas.pop();
         }),
         ("doubling ciphertext dropped", Decoding, |t| {
             t.a_ec_mac.doubling.pop();
@@ -1139,7 +1294,7 @@ fn malformed_tables_are_rejected() {
         }),
         ("sixth polynomial term", Decoding, |t| {
             let term = t.a_ec_mac.x[0].tables.pop().unwrap();
-            t.a_ec_mac.y.as_mut().unwrap()[0].tables.push(term);
+            t.a_ec_mac.y[0].tables.push(term);
         }),
         ("monomial changed", Shape, |t| {
             t.a_ec_mac.x[0].tables[0].1 = Monomial::new(200, 200)
@@ -1206,14 +1361,15 @@ fn inflated_vector_length_fails_to_deserialize() {
 }
 
 /// Every vector length can be one `garble` gives while the table still holds
-/// more than `garble` gives, here Y tables on a compact converter, so decoding
-/// also stops at the garbled size.
+/// more than `garble` gives, here an extra polynomial term in `z` (length 3
+/// within `AtMost<5>`), so decoding also stops at the garbled size.
 #[test]
 fn table_beyond_the_garbled_size_fails_to_deserialize() {
     let f = fixture();
     let bytes = serialize(&f.garbling.table);
     let mut table = deserialize(&bytes);
-    table.c_ec_mac.y = Some(deserialize(&bytes).c_ec_mac.x);
+    let extra = deserialize(&bytes).c_ec_mac.x[0].tables.pop().unwrap();
+    table.c_ec_mac.z[0].tables.push(extra);
     let mutated = serialize(&table);
     assert!(mutated.len() > Table::<1>::garbled_size(Compress::Yes));
     assert!(matches!(
@@ -1222,8 +1378,9 @@ fn table_beyond_the_garbled_size_fails_to_deserialize() {
     ));
 }
 
-/// Tables of the right shape can still disagree with each other. The compact
-/// converters then decode an x with no curve point, which used to panic.
+/// Tables of the right shape can still disagree with each other. Disagreeing
+/// coordinate tables then decode an off-curve point, which must return
+/// `InvalidMacPoint` rather than panic.
 #[test]
 fn inconsistent_converters_do_not_panic() {
     let f = fixture();
@@ -1340,7 +1497,8 @@ fn fixture_without_garbled_inputs() -> VerifierKey<0> {
 }
 
 /// A flipped bit anywhere in a hidden table either fails to deserialize or
-/// gives a table that evaluates without panicking.
+/// gives a table that evaluates without panicking (on both valid and
+/// off-subgroup inputs, so subgroup-check error paths are exercised too).
 #[test]
 fn flipped_bits_do_not_panic() {
     use ark_std::rand::Rng;
@@ -1348,11 +1506,15 @@ fn flipped_bits_do_not_panic() {
     let f = fixture();
     let bytes = serialize(&f.garbling.table);
     let mut rng = StdRng::seed_from_u64(SEED);
+    let three_torsion = with_a(&f.proof, G1Affine::new_unchecked(Fq::ZERO, Fq::from(2u64)));
+    let off_g2 = with_b(&f.proof, get_curve_point_not_in_g2(&mut rng));
     for _ in 0..16 {
         let mut flipped = bytes.clone();
         flipped[rng.gen_range(0..bytes.len())] ^= 1 << rng.gen_range(0..8);
         if let Ok(table) = Table::<1>::deserialize_compressed(&flipped[..]) {
-            let _ = evaluate_table(&f.verifier_key, &table, &f.garbling.input_mac_key, &f.proof);
+            for input in [&f.proof, &three_torsion, &off_g2] {
+                let _ = evaluate_table(&f.verifier_key, &table, &f.garbling.input_mac_key, input);
+            }
         }
     }
 }
@@ -1363,7 +1525,7 @@ fn flipped_bits_do_not_panic() {
 fn huge_length_prefixes_are_rejected() {
     let f = fixture();
     let bytes = serialize(&f.garbling.table);
-    let lengths = [KAPPA_A, KAPPA_B, COMPONENT_BITS].map(|len| (len as u64).to_le_bytes());
+    let lengths = [KAPPA_A, KAPPA_B, FQ_BITS, FR_BITS].map(|len| (len as u64).to_le_bytes());
     let prefixes: Vec<_> = (0..bytes.len() - 8)
         .filter(|&i| lengths.iter().any(|len| bytes[i..i + 8] == *len))
         .collect();

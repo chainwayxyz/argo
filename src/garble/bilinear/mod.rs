@@ -1,6 +1,6 @@
 use std::{marker::PhantomData, ops::Neg};
 
-use ark_bn254::{Fq12, g1, g2};
+use ark_bls12_381::{Fq12, g1, g2};
 use ark_ec::{
     scalar_mul::glv::GLVConfig,
     short_weierstrass::{Affine, SWCurveConfig},

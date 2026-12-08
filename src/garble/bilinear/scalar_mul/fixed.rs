@@ -103,9 +103,9 @@ where
         phis.iter()
             .zip(k_scalars)
             .zip(k)
-            .for_each(|((phi, k_scalar), k)| {
+            .for_each(|((&phi, k_scalar), k)| {
                 keys.push(EndoMacKey {
-                    phi: phi.clone(),
+                    phi,
                     k_scalar: Some(k_scalar),
                     k,
                 })
@@ -228,7 +228,7 @@ fn test_scalar_mul_fixed() {
     use crate::{
         garble::groth16_verifier::KAPPA_B, mac::MacKey, utils::aes_hash::aes_ctr::clear_set,
     };
-    use ark_bn254::{Fr, G1Projective, g1::Config};
+    use ark_bls12_381::{Fr, G1Projective, g1::Config};
     use ark_std::rand::{SeedableRng, rngs::StdRng};
     use std::ops::Mul;
 

@@ -1,75 +1,19 @@
 use std::marker::PhantomData;
 
-use ark_bn254::{Fr, G1Projective, G2Projective, g1, g2};
-use ark_ec::{
-    AffineRepr, CurveGroup, PrimeGroup, ScalarMul,
-    scalar_mul::glv::GLVConfig,
-    short_weierstrass::{Affine, Projective},
-};
+use ark_bls12_381::{Fr, G1Projective, G2Projective, g1, g2};
+use ark_ec::{PrimeGroup, ScalarMul, scalar_mul::glv::GLVConfig, short_weierstrass::Affine};
 use ark_ff::{AdditiveGroup, PrimeField, UniformRand, Zero};
 use num_bigint::BigInt;
 use rand_core::CryptoRngCore;
 
 use crate::{
-    garble::{
-        bilinear::pairing::GENERATOR_EXPONENT,
-        groth16_verifier::{KAPPA_A, KAPPA_B},
-    },
+    garble::groth16_verifier::{KAPPA_A, KAPPA_B},
     mac::{
+        Random,
         ddh::DDHMacKey,
-        endo::{ENDO_SIZE, EndoMacKey, EndoScalar},
+        endo::{ENDO_SIZE, EndoMacKey, EndoScalar, PSqModR},
     },
-    utils::constants::R_MUL_COFACTOR_GENERATOR,
 };
-
-// r (phi B + K) = phi (r B) + (r K) = r_m
-// -r (phi B + K) = phi (-r B) - (r K) = -r_m
-//
-// We will publish r_K = r K in "cofactor group"
-// We will CDS decode r_m and -r_m
-//    i.e. we will take r_m - r_K =? phi(r B) for any phi in { NegInf, ... }
-//         we will take -r_m - r_K =? phi(r B) for any phi in { NegInf, ... }
-// At least one of them will always decode
-//.   i.e. we will always find a phi in the first check or one in the second check
-// Sometimes, we will find they *both* decode
-//.   i.e. WLOG r_m is the correct one so
-//.        r_m - r_K = phi (r B)
-//.        BUT by coincidence on B
-//.        -r_m - r_K = -(phi (r B)) - 2 r_K = psi (r B)
-// This is because the cofactor group has small subgroups (technically could also occur in the Gt decoding)
-// To solve this, we need to ensure the r_K are chosen so that this can occur at most one time
-//    i.e. for any single r_K we can always cause a decoding error by maliciously choosing B
-//.        pick a psi != phi, and let r B = -2 / (phi + psi) r_K
-//.        but we can ensure that *at most* most one failure can occur
-// for all (phi, psi, phi', psi') where phi != -psi and phi' != -psi'
-// must have (phi + psi) r_(K,i) != (phi' + psi') r_(K,j)
-// Note: r_K does not have to be random
-// We should also choose the phi such that given n-1 of them we can always recover the last one
-// i.e. the sum mod 7 is always zero
-//
-// Let G' = r * G
-// Let K_i = (x * r_i * H) + GENERATOR_EXPONENT^i * G'
-fn derive_b_ks(g2_b_ks: &[Affine<g2::Config>; KAPPA_B]) -> [Affine<g2::Config>; KAPPA_B] {
-    let mut b_ks = [Projective::<g2::Config>::zero(); KAPPA_B];
-    b_ks.iter_mut()
-        .zip(g2_b_ks.iter())
-        .enumerate()
-        .for_each(|(i, (b_k, g2_b_k))| {
-            *b_k = *g2_b_k
-                + R_MUL_COFACTOR_GENERATOR.mul_bigint(
-                    BigInt::from(GENERATOR_EXPONENT as u8)
-                        .pow(i as u32)
-                        .to_u64_digits()
-                        .1,
-                )
-        });
-
-    let b_ks = Projective::<g2::Config>::normalize_batch(&b_ks);
-
-    // This unwrap cannot fail since g2_b_ks is a fixed array of length
-    // `KAPPA_B`.
-    b_ks.try_into().unwrap()
-}
 
 fn derive_phis_from_x(x: Fr) -> [EndoScalar<g1::Config>; KAPPA_A] {
     let phi_components = |z: u8| match z {
@@ -110,10 +54,11 @@ fn derive_phis_from_x(x: Fr) -> [EndoScalar<g1::Config>; KAPPA_A] {
             b_signed = -b_signed
         };
 
-        let a = a_signed - &b_signed;
-        let b = -b_signed;
-
-        (a, b)
+        // On BLS12-381 G1, `-LAMBDA == p^2 mod r == omega_scalar`, so our
+        // recoding basis `w = omega_scalar^4 = -omega_scalar` equals `LAMBDA`
+        // directly: `scalar_decomposition` yields `x = a_signed + b_signed * w (mod r)`.
+        debug_assert_eq!(-g1::Config::LAMBDA, g1::Config::p_sq_mod_r());
+        (a_signed, b_signed)
     };
 
     for _ in 0..KAPPA_A {
@@ -124,7 +69,7 @@ fn derive_phis_from_x(x: Fr) -> [EndoScalar<g1::Config>; KAPPA_A] {
         let (d, e) = phi_components(z);
 
         let phi = phi_mapping(z);
-        endoscalars.push(phi.clone());
+        endoscalars.push(phi);
 
         let a_prime: BigInt = a - d;
         let b_prime: BigInt = b - e;
@@ -135,6 +80,8 @@ fn derive_phis_from_x(x: Fr) -> [EndoScalar<g1::Config>; KAPPA_A] {
         a = u / ENDO_SIZE;
         b = v / ENDO_SIZE;
     }
+
+    debug_assert!(a.is_zero() && b.is_zero());
 
     // This unwrap cannot fail since `endoscalars` was constructed in a for
     // loop ranging from 0..KAPPA_A.
@@ -168,9 +115,9 @@ pub(crate) fn a_ec_mac_key(
 
     // Build A_mac_key
     let mut A_mac_key = Vec::with_capacity(KAPPA_A);
-    for ((phi, &k_scalar), &k) in A_phis.iter().zip(A_ks_scalar.iter()).zip(A_ks.iter()) {
+    for ((&phi, &k_scalar), &k) in A_phis.iter().zip(A_ks_scalar.iter()).zip(A_ks.iter()) {
         A_mac_key.push(EndoMacKey {
-            phi: phi.clone(),
+            phi,
             k_scalar: Some(k_scalar),
             k,
         });
@@ -195,12 +142,10 @@ pub(crate) fn b_mac_key(
         .zip(rs.iter())
         .for_each(|(val, r)| *val = -*r * x);
 
-    let g2_B_ks = G2Projective::generator().batch_mul(&g2_B_ks_scalar);
-    // This unwrap cannot fail since `g2_B_ks_scalar` is a fixed array of
-    // length `KAPPA_B`.
-    let B_ks = derive_b_ks(&g2_B_ks.try_into().unwrap());
+    let B_ks = G2Projective::generator().batch_mul(&g2_B_ks_scalar);
 
-    let B_phis = EndoScalar::<g2::Config>::sample_endoscalars_with_checksum::<KAPPA_B>(rng);
+    let B_phis: [EndoScalar<g2::Config>; KAPPA_B] =
+        std::array::from_fn(|_| EndoScalar::random(rng));
 
     // This is a DDHMacKey
     // scalar is x, public vector is [r_i]G
@@ -208,17 +153,15 @@ pub(crate) fn b_mac_key(
         // This unwrap cannot fail since `rs` is a fixed array of
         // length `KAPPA_B`.
         T: G2Projective::generator().batch_mul(&rs).try_into().unwrap(),
-        // This unwrap cannot fail since `B_phis` is a vector of
-        // length `KAPPA_B`.
-        phis: B_phis.clone().try_into().unwrap_or_else(|_| panic!()),
+        phis: B_phis,
         a: -x,
     };
 
     // Build B_mac_key
     let mut B_mac_key = Vec::with_capacity(KAPPA_B);
-    for ((phi, &k_scalar), &k) in B_phis.iter().zip(g2_B_ks_scalar.iter()).zip(B_ks.iter()) {
+    for ((&phi, &k_scalar), &k) in B_phis.iter().zip(g2_B_ks_scalar.iter()).zip(B_ks.iter()) {
         B_mac_key.push(EndoMacKey {
-            phi: phi.clone(),
+            phi,
             k_scalar: Some(k_scalar),
             k,
         });
@@ -228,4 +171,50 @@ pub(crate) fn b_mac_key(
     let b_ec_mac_key = B_mac_key.try_into().unwrap_or_else(|_| panic!());
 
     (ddh_mac_key, b_ec_mac_key)
+}
+
+#[test]
+fn test_derive_phis_from_x() {
+    use crate::utils::bits::pow_n_lincomb;
+    use ark_ff::Field;
+    use ark_std::rand::{SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(0);
+    // Boundary scalars near the corners of BLS12-381's GLV decomposition box
+    // `a in [-u^2/2, u^2/2], b in [-(u^2 - 1), 0]`, which reach step 92.
+    let u2 = Fr::from(0xd201_0000_0001_0000u64).square();
+    let half_u2 = u2 * Fr::from(2u64).inverse().unwrap();
+    let glv_corners = [
+        half_u2 - (u2 - Fr::from(2u64)) * g1::Config::LAMBDA,
+        half_u2 - (u2 - Fr::from(1u64)) * g1::Config::LAMBDA,
+        -half_u2 - (u2 - Fr::from(1u64)) * g1::Config::LAMBDA,
+    ];
+    let edge_scalars = [
+        Fr::ZERO,
+        Fr::from(1u64),
+        -Fr::from(1u64),
+        Fr::from(u64::MAX),
+        -Fr::from(u64::MAX),
+    ];
+
+    let mut hit_max_step = false;
+    for x in edge_scalars
+        .into_iter()
+        .chain(glv_corners)
+        .chain((0..200).map(|_| Fr::rand(&mut rng)))
+    {
+        let phis = derive_phis_from_x(x);
+        if !matches!(phis[KAPPA_A - 1], EndoScalar::NegInf(_)) {
+            hit_max_step = true;
+        }
+        let reconstructed = pow_n_lincomb::<_, Fr, Fr>(
+            phis.iter().map(|phi| phi.as_scalar()),
+            EndoScalar::<g1::Config>::two_minus_omega(),
+        );
+        assert_eq!(x, reconstructed);
+    }
+    assert!(
+        hit_max_step,
+        "expected a corner scalar to reach step {KAPPA_A}"
+    );
 }

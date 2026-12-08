@@ -3,7 +3,8 @@
 //! - (A, B, C, x) that does not satisfy e(A, B) e(C, H_1) e([x], H_2) = c^{-1},
 //!   where [x] = Σ x_l G1_l over the `N` garbled public inputs, and H_1, c are
 //!   from the verifier key;
-//! - (A, B, C) where any of the points is an invalid curve point;
+//! - (A, B, C) where any of the points is not on its curve or not in its
+//!   prime-order subgroup (G1 for A and C, G2 for B);
 //! - (A, B, C) where any of the (x, y) coordinates is larger than |Fq|;
 //! - `x_l` where `x_l` is larger than |Fr|.
 //!
@@ -19,41 +20,34 @@ mod golden_tests;
 
 use core::panic;
 
-use ark_bn254::{Fq, Fq2, Fq12, Fr, G1Affine, G1Projective, G2Affine, g1, g2};
-use ark_ec::{
-    AffineRepr, CurveGroup,
-    short_weierstrass::{Affine, Projective},
-};
-use ark_ff::{AdditiveGroup, CyclotomicMultSubgroup, Field, PrimeField};
+use ark_bls12_381::{Fq, Fq2, Fq12, Fr, G1Affine, G1Projective, G2Affine, g1, g2};
+use ark_ec::{AffineRepr, CurveGroup};
+use ark_ff::{AdditiveGroup, Field, PrimeField};
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
 };
 use ark_std::UniformRand;
-use num_bigint::BigInt;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRngCore, SeedableRng};
 
 use crate::{
     garble::{
         Circuit, Nonce,
-        bilinear::{
-            pairing::{self, GENERATOR_EXPONENT},
-            scalar_mul,
-        },
+        bilinear::{pairing, scalar_mul},
         bivariate, conditional_reveal, field_mac_to_ec_mac,
         keys::{a_ec_mac_key, b_mac_key},
+        subgroup_check,
     },
     mac::{
-        IteratedMac, Mac, MacKey, Random, RandomFromPhi,
+        Mac, MacKey, Random, RandomFromPhi,
         bit::bytes::{Bit16ByteMac, Bit16ByteMacKey},
         ddh::DDHMac,
         digit,
-        endo::{EndoMacFq12, EndoMacG2, EndoMacKeyG1, EndoScalar},
+        endo::{EndoMacFq12, EndoMacKeyG1, EndoScalar},
     },
     utils::{
         aes_hash::aes_ctr::AesCacheScope,
         bits::ToBits,
-        constants::R_MUL_COFACTOR_GENERATOR,
         error::{EvalError, GarbleError, InputError},
         group::checked_multi_pairing,
         serde::Array,
@@ -72,10 +66,10 @@ use crate::{
 #[cfg(test)]
 use ark_std::rand::rngs::StdRng;
 #[cfg(any(test, feature = "groth16"))]
-use {ark_bn254::Bn254, ark_ec::pairing::Pairing};
+use {ark_bls12_381::Bls12_381, ark_ec::pairing::Pairing};
 
-// KAPPA_B is 1 + log_7(2^128)
-pub const KAPPA_B: usize = 46 + 1;
+// KAPPA_B is ceil(log_7(2^128))
+pub const KAPPA_B: usize = 46;
 // KAPPA_A is ceil(log_7(r))
 pub const KAPPA_A: usize = 92;
 
@@ -105,7 +99,7 @@ impl<const N: usize> VerifierKey<N> {
     /// input in order; exactly `N` of them must be [`PublicInput::Garbled`].
     #[cfg(any(test, feature = "groth16"))]
     pub fn from_groth16(
-        vk: &ark_groth16::VerifyingKey<Bn254>,
+        vk: &ark_groth16::VerifyingKey<Bls12_381>,
         inputs: &[PublicInput],
     ) -> Result<Self, VerifierKeyError> {
         let (ic0, ics) = vk
@@ -136,7 +130,7 @@ impl<const N: usize> VerifierKey<N> {
                 })?;
 
         // e(A, B) = e(alpha, beta) e(L, gamma) e(C, delta)
-        let c = Bn254::multi_pairing([vk.alpha_g1, l.into_affine()], [vk.beta_g2, vk.gamma_g2])
+        let c = Bls12_381::multi_pairing([vk.alpha_g1, l.into_affine()], [vk.beta_g2, vk.gamma_g2])
             .0
             .inverse()
             .ok_or(VerifierKeyError::DegenerateKey)?;
@@ -186,22 +180,24 @@ impl<const N: usize> Input<N> {
     }
 }
 
-/// Bits in each proof component: a coordinate in Fq or a public input in Fr.
-pub const COMPONENT_BITS: usize = Fq::MODULUS_BIT_SIZE as usize;
-const _: () = assert!(Fr::MODULUS_BIT_SIZE as usize == COMPONENT_BITS);
+/// Bits in a base-field coordinate (`Fq`).
+pub const FQ_BITS: usize = Fq::MODULUS_BIT_SIZE as usize;
+
+/// Bits in a garbled public input (`Fr`).
+pub const FR_BITS: usize = Fr::MODULUS_BIT_SIZE as usize;
 
 /// A, B and C have 8 base-field coordinates.
 const POINT_COMPONENTS: usize = 8;
 
 /// The clear proof as raw bits, in label order: A.x, A.y, B.x.c0, B.x.c1,
-/// B.y.c0, B.y.c1, C.x, C.y, then each garbled public input, every component
-/// least significant bit first. A component need not be below its modulus; one
-/// that isn't reveals the secret.
+/// B.y.c0, B.y.c1, C.x, C.y (each `FQ_BITS`), then each garbled public input
+/// (`FR_BITS`), every component least significant bit first. A component need
+/// not be below its modulus; one that isn't reveals the secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputBits<const N: usize = 1>(Vec<bool>);
 
 impl<const N: usize> InputBits<N> {
-    pub const LEN: usize = (POINT_COMPONENTS + N) * COMPONENT_BITS;
+    pub const LEN: usize = POINT_COMPONENTS * FQ_BITS + N * FR_BITS;
 
     pub fn new(bits: Vec<bool>) -> Result<Self, InputError> {
         if bits.len() != Self::LEN {
@@ -217,8 +213,15 @@ impl<const N: usize> InputBits<N> {
         &self.0
     }
 
-    fn component(&self, index: usize) -> &[bool] {
-        &self.0[index * COMPONENT_BITS..(index + 1) * COMPONENT_BITS]
+    pub(crate) fn point_component(&self, index: usize) -> &[bool] {
+        debug_assert!(index < POINT_COMPONENTS);
+        &self.0[index * FQ_BITS..(index + 1) * FQ_BITS]
+    }
+
+    pub(crate) fn input_component(&self, index: usize) -> &[bool] {
+        debug_assert!(index < N);
+        let start = POINT_COMPONENTS * FQ_BITS + index * FR_BITS;
+        &self.0[start..start + FR_BITS]
     }
 }
 
@@ -303,18 +306,18 @@ impl<const N: usize> InputMac<N> {
     fn collect(mut labels: impl Iterator<Item = Bit16ByteMac>) -> Self {
         let mut take = |bits: usize| labels.by_ref().take(bits).collect::<Vec<_>>();
         let A = bivariate::InputMac {
-            x: take(COMPONENT_BITS).into(),
-            y: take(COMPONENT_BITS).into(),
+            x: take(FQ_BITS).into(),
+            y: take(FQ_BITS).into(),
         };
         let B = bivariate::InputMac {
-            x: take(2 * COMPONENT_BITS).into(),
-            y: take(2 * COMPONENT_BITS).into(),
+            x: take(2 * FQ_BITS).into(),
+            y: take(2 * FQ_BITS).into(),
         };
         let C = bivariate::InputMac {
-            x: take(COMPONENT_BITS).into(),
-            y: take(COMPONENT_BITS).into(),
+            x: take(FQ_BITS).into(),
+            y: take(FQ_BITS).into(),
         };
-        let x = std::array::from_fn(|_| take(COMPONENT_BITS).into());
+        let x = std::array::from_fn(|_| take(FR_BITS).into());
         Self { A, B, C, x }
     }
 }
@@ -424,13 +427,15 @@ pub struct Table<const N: usize = 1> {
     x_G: Array<scalar_mul::fixed::Table<g1::Config, KAPPA_B>, N>,
     // Maps input MAC of (A.x, A.y) to iterated MAC of A projective coordinates
     a_ec_mac: field_mac_to_ec_mac::Table<g1::Config, KAPPA_A>,
+    // Secret masked by hash_packed(A's endoscalars), for A's G1 m-torsion check
+    a_m_torsion_enc_s: Fq,
     // Maps input MAC of (B.x, B.y) to iterated MAC of B projective coordinates
     b_ec_mac: field_mac_to_ec_mac::Table<g2::Config, KAPPA_B>,
     // Maps input MAC of (C.x, C.y) to iterated MAC of C projective coordinates
     c_ec_mac: field_mac_to_ec_mac::Table<g1::Config, KAPPA_B>,
     // e(A,B)
     pairing: pairing::Table,
-    // Leaks secret if evaluated on an input != 1 and its MAC
+    // Leaks secret if evaluated on an input != 1 and its MAC (also masks B/C cofactor checks)
     pub conditional_reveal: conditional_reveal::Table<KAPPA_B>,
     // Global ID of this instance
     gid: GID,
@@ -453,6 +458,11 @@ impl<const N: usize> CanonicalDeserialize for Table<N> {
             )?,
             x_G: CanonicalDeserialize::deserialize_with_mode(&mut reader, compress, validate)?,
             a_ec_mac: CanonicalDeserialize::deserialize_with_mode(&mut reader, compress, validate)?,
+            a_m_torsion_enc_s: CanonicalDeserialize::deserialize_with_mode(
+                &mut reader,
+                compress,
+                validate,
+            )?,
             b_ec_mac: CanonicalDeserialize::deserialize_with_mode(&mut reader, compress, validate)?,
             c_ec_mac: CanonicalDeserialize::deserialize_with_mode(&mut reader, compress, validate)?,
             pairing: CanonicalDeserialize::deserialize_with_mode(&mut reader, compress, validate)?,
@@ -471,6 +481,7 @@ impl<const N: usize> Valid for Table<N> {
         self.input_validity.check()?;
         self.x_G.check()?;
         self.a_ec_mac.check()?;
+        self.a_m_torsion_enc_s.check()?;
         self.b_ec_mac.check()?;
         self.c_ec_mac.check()?;
         self.pairing.check()?;
@@ -507,41 +518,37 @@ impl<const N: usize> Table<N> {
         let (pairing, pairing_output_mac_key) =
             pairing::Table::garble(*rs, &(a_ec_mac_key.clone(), b_ddh_mac_key))?;
 
+        let a_m_torsion_enc_s =
+            secret + EndoScalar::hash_packed(a_ec_mac_key.iter().map(|key| key.phi));
+
         let enc_s = {
-            let hash_packed_phis = conditional_reveal::Table::<KAPPA_B>::hash_packed_phis(
-                pairing_output_mac_key.iter().map(|key| key.phi.clone()),
-            );
+            let hash_packed_phis =
+                EndoScalar::hash_packed(pairing_output_mac_key.iter().map(|key| key.phi));
             hash_packed_phis + secret
         };
 
         // Construct c_ec_mac_key to use the same `phi`s as pairing_output_mac_key.
         // c_ec_mac_key is used as the output key for field_to_ec_mac of `C`
         let mut c_ec_mac_key = Vec::with_capacity(KAPPA_B);
-        pairing_output_mac_key.iter().for_each(|key| {
-            c_ec_mac_key.push(EndoMacKeyG1::random_from_phi(rng, &key.phi.clone().into()))
-        });
+        pairing_output_mac_key
+            .iter()
+            .for_each(|key| c_ec_mac_key.push(EndoMacKeyG1::random_from_phi(rng, &key.phi.into())));
         // This unwrap cannot fail because `pairing_output_mac_key` is a fixed
         // array of `[EndoMacFq12Key; KAPPA_B]`.
         let c_ec_mac_key: [EndoMacKeyG1; KAPPA_B] =
             c_ec_mac_key.try_into().unwrap_or_else(|_| panic!());
 
-        // Raw range and curve checks must use the first nonces so evaluation
-        // can reject malformed inputs before point conversion or scalar mul.
-        let input_validity = {
-            let aux = input_validity::Aux {
-                secret,
-                gid,
-                b_ec_mac_key: Box::new(b_ec_mac_key.clone()),
-            };
-            input_validity::Table::garble(parent_nonce, rng, &aux, input_mac_key)?
-        };
+        // Raw range, curve, and 3-torsion checks must use the first nonces so
+        // evaluation can reject malformed inputs before point conversion or scalar mul.
+        let input_validity =
+            input_validity::Table::garble(parent_nonce, rng, secret, gid, input_mac_key)?;
 
         // Garbling table for field_to_ec_mac of `A`
         let a_ec_mac = field_mac_to_ec_mac::Table::garble(
             parent_nonce,
             rng,
             // The a_ec_mac_key that we sampled earlier
-            Some((true, a_ec_mac_key.clone(), secret)),
+            Some((a_ec_mac_key.clone(), secret)),
             // Input MAC key for the (x, y) coordinates of `A`
             &input_mac_key.A,
         )?
@@ -552,7 +559,7 @@ impl<const N: usize> Table<N> {
             parent_nonce,
             rng,
             // The b_ec_mac_key that we sampled earlier
-            Some((false, b_ec_mac_key.clone(), secret)),
+            Some((b_ec_mac_key.clone(), secret)),
             // Input MAC key for the (x, y) coordinates of `B`
             &input_mac_key.B,
         )?
@@ -563,7 +570,7 @@ impl<const N: usize> Table<N> {
             parent_nonce,
             rng,
             // The c_ec_mac_key that we sampled earlier
-            Some((false, c_ec_mac_key.clone(), secret)),
+            Some((c_ec_mac_key.clone(), secret)),
             // Input MAC key for the (x, y) coordinates of `C`
             &input_mac_key.C,
         )?
@@ -575,7 +582,7 @@ impl<const N: usize> Table<N> {
                 .iter_mut()
                 .zip(pairing_output_mac_key.iter())
                 .for_each(|(endoscalar, key)| {
-                    *endoscalar = key.phi.clone().into();
+                    *endoscalar = key.phi.into();
                 });
             // This unwrap cannot fail because `pairing_output_mac_key` is a
             // fixed array of length `KAPPA_B`.
@@ -588,7 +595,7 @@ impl<const N: usize> Table<N> {
                 let (table, key) = scalar_mul::fixed::Table::garble(
                     parent_nonce,
                     rng,
-                    Some((*G1, c_phis.clone())),
+                    Some((*G1, c_phis)),
                     input_mac_key,
                 )?;
                 tables.push(table);
@@ -621,6 +628,7 @@ impl<const N: usize> Table<N> {
             input_validity,
             x_G,
             a_ec_mac,
+            a_m_torsion_enc_s,
             b_ec_mac,
             c_ec_mac,
             pairing,
@@ -638,20 +646,20 @@ impl<const N: usize> Table<N> {
     /// deserialization stops reading.
     pub fn garbled_size(compress: Compress) -> usize {
         match compress {
-            Compress::Yes => 18_045_159 + 30_322 * N,
-            Compress::No => 18_051_175 + 33_362 * N,
+            Compress::Yes => 66_588_983 + 31_869 * N,
+            Compress::No => 66_593_399 + 36_333 * N,
         }
     }
 
     /// Whether every part has the shape `garble` produces: the replica and bit
-    /// counts, the Y tables, the polynomial monomials and the gids. Check this
-    /// before accepting a table from a garbler; `evaluate_bits` checks it too.
+    /// counts, the polynomial monomials and the gids. Check this before
+    /// accepting a table from a garbler; `evaluate_bits` checks it too.
     pub fn has_garbled_shape(&self) -> bool {
         self.input_validity.has_garbled_shape(&self.gid)
             && self.x_G.iter().all(|table| table.has_garbled_shape())
-            && self.a_ec_mac.has_garbled_shape(true)
-            && self.b_ec_mac.has_garbled_shape(false)
-            && self.c_ec_mac.has_garbled_shape(false)
+            && self.a_ec_mac.has_garbled_shape()
+            && self.b_ec_mac.has_garbled_shape()
+            && self.c_ec_mac.has_garbled_shape()
     }
 
     /// Evaluates against `verifier_key` on the raw proof bits and their
@@ -692,6 +700,12 @@ impl<const N: usize> Table<N> {
             result => result?.1,
         };
 
+        if let Some(secret) =
+            subgroup_check::reveal_g1_m_torsion(self.a_m_torsion_enc_s, &A.into(), &a_ec_mac)?
+        {
+            return Ok(Some(secret));
+        }
+
         // Evaluate the field_to_ec_mac table for `B`.
         let b_ec_mac = match self.b_ec_mac.evaluate(parent_nonce, &B, &input_mac.B) {
             Err(EvalError::DoublingInput(replica)) => {
@@ -701,8 +715,7 @@ impl<const N: usize> Table<N> {
         };
 
         if let Some(secret) =
-            self.input_validity
-                .evaluate_subgroup(parent_nonce, &B.into(), &b_ec_mac)?
+            subgroup_check::reveal_g2_cofactor(self.conditional_reveal.enc_s, &B.into(), &b_ec_mac)?
         {
             return Ok(Some(secret));
         }
@@ -714,6 +727,14 @@ impl<const N: usize> Table<N> {
             }
             result => result?.1,
         };
+
+        if let Some(secret) = subgroup_check::reveal_g1_m_torsion(
+            self.conditional_reveal.enc_s,
+            &C.into(),
+            &c_ec_mac,
+        )? {
+            return Ok(Some(secret));
+        }
 
         // Σ_l MAC([x_l]G1_l) for each replica. All x_G tables share the
         // pairing output's phis, so the sum is a MAC of [x] = Σ_l x_l G1_l.
@@ -728,68 +749,37 @@ impl<const N: usize> Table<N> {
             G1Projective::normalize_batch(&sums)
         };
 
-        // Compute the pairing e(A,B) e(C, H_1) on the input A, B, C
+        // Compute the pairing e(A,B) e(C, H_1) e([x], H_2) * c on the input.
         let conditional_reveal_input = verifier_key.pairing(&input)?;
 
-        // Compute the pairing e(A,B) e(C, H_1) on the MACs of A, B, C
-        let conditional_reveal_macs = {
-            let to_ddh_mac = |ec_mac: &IteratedMac<Affine<g2::Config>, EndoMacG2, KAPPA_B>| {
-                let mut macs = Vec::with_capacity(KAPPA_B);
-                for (i, mac) in ec_mac.iter().enumerate() {
-                    let mac = **mac
-                        - R_MUL_COFACTOR_GENERATOR.mul_bigint(
-                            BigInt::from(GENERATOR_EXPONENT)
-                                .pow(i as u32)
-                                .to_u64_digits()
-                                .1,
-                        );
-                    macs.push(mac);
-                }
-                let macs = Projective::<g2::Config>::normalize_batch(&macs);
-                macs.try_into()
-                    .map(DDHMac)
-                    .map_err(|_| EvalError::MalformedTable)
-            };
+        // Compute the pairing e(A,B) e(C, H_1) e([x], H_2) on the MACs.
+        // Because `b_ec_mac` and `c_ec_mac` carry full Jacobian coordinates and
+        // `B_ks` live in `G2`, there is no sign ambiguity or cofactor offset.
+        let conditional_reveal_mac = {
+            let b_ddh_mac = DDHMac(std::array::from_fn(|i| *b_ec_mac[i]));
+            let ab_mac = self
+                .pairing
+                .evaluate(&(A.into(), B.into()), &(a_ec_mac, b_ddh_mac))?;
 
-            let mut AB_macs = Vec::with_capacity(2);
-            for b_ddh_mac in [to_ddh_mac(&b_ec_mac)?, to_ddh_mac(&-b_ec_mac)?] {
-                AB_macs.push(
-                    self.pairing
-                        .evaluate(&(A.into(), B.into()), &(a_ec_mac.clone(), b_ddh_mac))?,
-                );
-            }
-
-            // e(C, H1) e(x_G, H2) for +C and -C, using e(-C, H1) = e(C, H1)^-1.
-            let mut c_terms = [Vec::with_capacity(KAPPA_B), Vec::with_capacity(KAPPA_B)];
-            for (C, x_G) in c_ec_mac.iter().zip(&x_G_mac) {
-                let C_term = checked_multi_pairing([**C], [H1])?;
-                let x_G_term = if x_G.is_zero() {
+            let mut macs = Vec::with_capacity(KAPPA_B);
+            for ((C, x_G), ab) in c_ec_mac.iter().zip(&x_G_mac).zip(ab_mac.iter()) {
+                let c_term = checked_multi_pairing([**C], [H1])?;
+                let x_g_term = if x_G.is_zero() {
                     Fq12::ONE
                 } else {
                     checked_multi_pairing([*x_G], [H2])?
                 };
-                let C_term_inverse = C_term
-                    .cyclotomic_inverse()
-                    .ok_or(EvalError::DegeneratePairing)?;
-                c_terms[0].push(C_term * x_G_term);
-                c_terms[1].push(C_term_inverse * x_G_term);
+                macs.push(EndoMacFq12::from(c_term * x_g_term * **ab));
             }
 
-            let mut results = Vec::with_capacity(4); // 2 * 2 = 4 combinations
-            for AB_mac in &AB_macs {
-                for c_term in &c_terms {
-                    let conditional_reveal_mac: [EndoMacFq12; KAPPA_B] =
-                        std::array::from_fn(|i| EndoMacFq12::from(c_term[i] * *AB_mac[i]));
-                    results.push(conditional_reveal_mac.into());
-                }
-            }
-
-            results
+            let macs: [EndoMacFq12; KAPPA_B] =
+                macs.try_into().map_err(|_| EvalError::MalformedTable)?;
+            macs.into()
         };
 
         // Evaluate the conditional reveal circuit.
         self.conditional_reveal
-            .evaluate(&conditional_reveal_input, &conditional_reveal_macs)
+            .evaluate(&conditional_reveal_input, &conditional_reveal_mac)
     }
 }
 
@@ -833,8 +823,8 @@ fn test_valid_groth16() {
     let H2 = G2Affine::rand(&mut rng);
 
     // Construct `c` for the verifier key s.t. our chosen inputs are valid,
-    // i.e. e(A,B) e(C, H_1) = c^{-1}
-    let c = Bn254::multi_pairing(
+    // i.e. e(A,B) e(C, H_1) e([x], H_2) = c^{-1}
+    let c = Bls12_381::multi_pairing(
         vec![
             input.A.into(),
             input.C.into(),
@@ -871,7 +861,7 @@ fn test_invalid_groth16() {
         G1: [G1Affine::rand(&mut rng)],
         H1: G2Affine::rand(&mut rng),
         H2: G2Affine::rand(&mut rng),
-        c: Bn254::pairing(G1Affine::rand(&mut rng), G2Affine::generator()).0,
+        c: Bls12_381::pairing(G1Affine::rand(&mut rng), G2Affine::generator()).0,
     };
 
     let output = test_groth16(&mut rng, &input, &verifier_key, secret);
@@ -883,7 +873,7 @@ fn test_invalid_groth16() {
 /// Roundtrip serialisation and deserialisation of the table.
 fn test_groth16_serde_roundtrip() {
     use crate::mac::MacKey;
-    use ark_bn254::{G1Projective, G2Projective};
+    use ark_bls12_381::{G1Projective, G2Projective};
     use ark_ec::PrimeGroup;
     use ark_ff::UniformRand;
     use ark_std::rand::rngs::StdRng;
@@ -897,7 +887,7 @@ fn test_groth16_serde_roundtrip() {
         G1: [G1Affine::rand(&mut rng)],
         H1: G2Affine::rand(&mut rng),
         H2: G2Affine::rand(&mut rng),
-        c: Bn254::pairing(G1Projective::rand(&mut rng), G2Projective::generator()).0,
+        c: Bls12_381::pairing(G1Projective::rand(&mut rng), G2Projective::generator()).0,
     };
 
     let Garbling {

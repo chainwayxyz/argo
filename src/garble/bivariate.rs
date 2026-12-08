@@ -199,7 +199,7 @@ where
     C::BaseField: Field,
 {
     /// The identity has no affine coordinates and becomes (0, 0), which is on
-    /// neither BN254 G1 nor its twist, so evaluation reveals the secret for it.
+    /// neither BLS12-381 G1 nor its twist, so evaluation reveals the secret for it.
     fn from(value: C) -> Self {
         let (x, y) = value
             .xy()
@@ -439,12 +439,12 @@ where
 
 #[test]
 fn test_random_biquadratic_fq() {
-    test_random_biquadratic::<ark_bn254::Fq>();
+    test_random_biquadratic::<ark_bls12_381::Fq>();
 }
 
 #[test]
 fn test_random_biquadratic_fq2() {
-    test_random_biquadratic::<ark_bn254::Fq2>();
+    test_random_biquadratic::<ark_bls12_381::Fq2>();
 }
 
 /// Obliviously evaluate the polynomial:
@@ -525,10 +525,10 @@ where
 
 #[test]
 fn test_curve_membership_secret_revelation_fq() {
-    test_curve_membership_secret_revelation::<ark_bn254::g1::Config>();
+    test_curve_membership_secret_revelation::<ark_bls12_381::g1::Config>();
 }
 
 #[test]
 fn test_curve_membership_secret_revelation_fq2() {
-    test_curve_membership_secret_revelation::<ark_bn254::g2::Config>();
+    test_curve_membership_secret_revelation::<ark_bls12_381::g2::Config>();
 }

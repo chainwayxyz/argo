@@ -10,7 +10,7 @@ use std::any::type_name;
 #[cfg(test)]
 use crate::garble::groth16_verifier::{KAPPA_A, KAPPA_B};
 
-use ark_bn254::Fq;
+use ark_bls12_381::Fq;
 use ark_ec::{AffineRepr, CurveConfig, scalar_mul::glv::GLVConfig, short_weierstrass::Affine};
 use ark_ff::{Field, batch_inversion};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -23,7 +23,7 @@ use crate::{
     },
     mac::{
         MacKey, Random, RandomFromPhi,
-        endo::{Endo, EndoMac, EndoMacKey, EndoScalar, IteratedEndoMac, PSqModR},
+        endo::{Endo, EndoMac, EndoMacKey, IteratedEndoMac, PSqModR},
     },
     utils::{
         bits::{FromBits, NumBits, ToBits},
@@ -38,6 +38,9 @@ pub(crate) type OutputMac<Config, const KAPPA: usize> =
     IteratedEndoMac<Config, Affine<Config>, KAPPA>;
 pub type OutputMacKey<Config, const KAPPA: usize> = [EndoMacKey<Config, Affine<Config>>; KAPPA];
 
+pub(crate) const DOUBLING_SECRET_BYTES: usize = 48;
+pub(crate) const DOUBLING_CIPHERTEXT_LEN: usize = DOUBLING_SECRET_BYTES + 16;
+
 #[derive(CanonicalSerialize, CanonicalDeserialize)]
 pub struct Table<C, const KAPPA: usize>
 where
@@ -45,13 +48,12 @@ where
     C::BaseField: Field + NumBits + FromBits<bool, C::BaseField> + Random,
     <C::BaseField as Field>::BasePrimeField: FromLeBytesModOrder,
 {
-    is_full: bool,
     pub(crate) x: Replicas<C, KAPPA>,
-    pub(crate) y: Option<Replicas<C, KAPPA>>,
+    pub(crate) y: Replicas<C, KAPPA>,
     pub(crate) z: Replicas<C, KAPPA>,
     // Per replica, the secret encrypted under the input labels of
     // phi^{-1}(K), the one input where the chord formula yields (0, 0, 0).
-    pub(crate) doubling: BoundedVec<[u8; 48], Len<KAPPA>>,
+    pub(crate) doubling: BoundedVec<[u8; DOUBLING_CIPHERTEXT_LEN], Len<KAPPA>>,
 }
 
 /// One coordinate's polynomial table per replica.
@@ -85,10 +87,14 @@ pub(crate) fn label_digest<F>(input_mac: &InputMac<F>) -> blake3::Hash {
     hasher.finalize()
 }
 
-pub(crate) fn apply_doubling_pad(bytes: &mut [u8; 48], labels: &blake3::Hash, replica: usize) {
+pub(crate) fn apply_doubling_pad(
+    bytes: &mut [u8; DOUBLING_CIPHERTEXT_LEN],
+    labels: &blake3::Hash,
+    replica: usize,
+) {
     let mut hasher = blake3::Hasher::new_keyed(labels.as_bytes());
     hasher.update(&(replica as u64).to_le_bytes());
-    let mut pad = [0; 48];
+    let mut pad = [0; DOUBLING_CIPHERTEXT_LEN];
     hasher.finalize_xof().fill(&mut pad);
     bytes
         .iter_mut()
@@ -102,22 +108,17 @@ where
     C::BaseField: Field + NumBits + FromBits<bool, C::BaseField> + Random,
     <C::BaseField as Field>::BasePrimeField: FromLeBytesModOrder,
 {
-    /// Whether this is the shape `garble` gives `KAPPA` replicas, with Y
-    /// tables exactly when `is_full`.
-    pub(crate) fn has_garbled_shape(&self, is_full: bool) -> bool {
+    /// Whether this is the full Jacobian shape `garble` gives `KAPPA` replicas.
+    pub(crate) fn has_garbled_shape(&self) -> bool {
         let replicas = |tables: &[bivariate::Table<C::BaseField>], monomials: &[Monomial]| {
             tables.len() == KAPPA
                 && tables
                     .iter()
                     .all(|table| table.has_garbled_shape(monomials))
         };
-        self.is_full == is_full
-            && replicas(&self.x, &X_MONOMIALS)
+        replicas(&self.x, &X_MONOMIALS)
+            && replicas(&self.y, &Y_MONOMIALS)
             && replicas(&self.z, &Z_MONOMIALS)
-            && match &self.y {
-                Some(y) => is_full && replicas(y, &Y_MONOMIALS),
-                None => !is_full,
-            }
             && self.doubling.len() == KAPPA
     }
 
@@ -135,10 +136,10 @@ where
             .ok_or(EvalError::MalformedTable)?;
         apply_doubling_pad(&mut plaintext, &label_digest(input_mac), replica);
         let invalid = || EvalError::DecryptionError(type_name::<Self>());
-        if plaintext[32..] != [0; 16] {
+        if plaintext[DOUBLING_SECRET_BYTES..] != [0; 16] {
             return Err(invalid());
         }
-        Fq::deserialize_compressed(&plaintext[..32]).map_err(|_| invalid())
+        Fq::deserialize_compressed(&plaintext[..DOUBLING_SECRET_BYTES]).map_err(|_| invalid())
     }
 }
 
@@ -153,7 +154,7 @@ where
     EndoMacKey<Config, Affine<Config>>:
         RandomFromPhi<Affine<Config>, EndoMac<Config, Affine<Config>>>,
 {
-    type Aux = (bool, OutputMacKey<Config, KAPPA>, Fq);
+    type Aux = (OutputMacKey<Config, KAPPA>, Fq);
 
     /// # Panics
     ///
@@ -167,7 +168,7 @@ where
         assert_eq!(Config::COEFF_A, F::ZERO);
 
         let mut nonce = parent_nonce.fork()?;
-        let (is_full, output_mac_key, secret) = aux
+        let (output_mac_key, secret) = aux
             .ok_or_else(|| GarbleError::AuxError(type_name::<Self::Aux>(), type_name::<Self>()))?;
 
         fn x_aux<C, F>(mac_key: &EndoMacKey<C, Affine<C>>, a2: F) -> Result<Poly<F>, GarbleError>
@@ -183,7 +184,7 @@ where
                 .ok_or_else(|| GarbleError::InvalidEndoMacKeyK(format!("{:?}", mac_key.k)))?;
             // f(X, Y) = phi * (X, Y) + K = (a X, b Y) + K
             let mut cs = {
-                //  (6, 1)                 # c0
+                //  (2*B, 1)               # c0
                 let c0 = Some(B.double());
                 //  (xQ_^2, xP_)           # c1
                 let c1 = Some(x.square());
@@ -219,11 +220,11 @@ where
                 .ok_or_else(|| GarbleError::InvalidEndoMacKeyK(format!("{:?}", mac_key.k)))?;
 
             let mut cs = {
-                //  (9*yQ_, 1)                  # c0
+                //  (3*B*yQ_, 1)                # c0
                 let c0 = Some(F::from(3) * B * y);
                 //  (0,   xP_),                 # c1 = 0
                 let c1 = None;
-                //  (-(yQ_^2 + 9), yP_)         # c2
+                //  (-(yQ_^2 + 3*B), yP_)       # c2
                 let c2 = Some(-(y.square() + F::from(3) * B));
                 //  (3 * xQ_ * yQ_, xP_^2),     # c3
                 let c3 = Some(F::from(3) * x * y);
@@ -292,30 +293,20 @@ where
                 bivariate::Table::garble(&mut nonce, rng, Some(x_aux(key, a2)?), input_mac_key)?.0;
             x.push(x_table);
 
-            if is_full {
-                // Scale y coordinate by a^3
-                let a3 = a2 * a;
-
-                let y_table = bivariate::Table::garble(
-                    &mut nonce,
-                    rng,
-                    Some(y_aux(key, a3)?),
-                    input_mac_key,
-                )?
-                .0;
-                y.push(y_table);
-            }
+            // Scale y coordinate by a^3
+            let a3 = a2 * a;
+            let y_table =
+                bivariate::Table::garble(&mut nonce, rng, Some(y_aux(key, a3)?), input_mac_key)?.0;
+            y.push(y_table);
 
             // Only the holder of phi^{-1}(K)'s labels can decrypt `secret`.
-            let doubling_input = EndoScalar::<Config>::iter()
-                .into_iter()
-                .take(6)
-                .map(|inverse| inverse.endo(key.k))
-                .find(|point| key.phi.endo(*point) == key.k);
-            let mut ciphertext = [0; 48];
+            let doubling_input = key.phi.inverse().map(|inverse| inverse.endo(key.k));
+            let mut ciphertext = [0; DOUBLING_CIPHERTEXT_LEN];
             match doubling_input {
                 Some(point) => {
-                    secret.serialize_compressed(&mut ciphertext[..32]).unwrap();
+                    secret
+                        .serialize_compressed(&mut ciphertext[..DOUBLING_SECRET_BYTES])
+                        .unwrap();
                     let labels = label_digest(&input_mac_key.encode(&point.into()));
                     apply_doubling_pad(&mut ciphertext, &labels, replica);
                 }
@@ -326,9 +317,8 @@ where
 
         Ok((
             Self {
-                is_full,
                 x: x.into(),
-                y: if is_full { Some(y.into()) } else { None },
+                y: y.into(),
                 z: z.into(),
                 doubling: doubling.into(),
             },
@@ -345,30 +335,13 @@ where
         let mut nonce = parent_nonce.fork()?;
 
         let mut xs = Vec::with_capacity(self.x.len());
-        let mut ys = if self.is_full {
-            Vec::with_capacity(self.x.len())
-        } else {
-            vec![]
-        };
+        let mut ys = Vec::with_capacity(self.y.len());
         let mut zs = Vec::with_capacity(self.z.len());
 
-        let y: &[_] = match (&self.y, self.is_full) {
-            (Some(y), true) => y,
-            (None, false) => &[],
-            _ => return Err(EvalError::MissingYTablesError),
-        };
-
-        for (idx, (x_table, z_table)) in self.x.iter().zip(self.z.iter()).enumerate() {
-            let z_table = z_table.evaluate(&mut nonce, input, input_mac)?.0;
-            zs.push(z_table);
-
-            let x_table = x_table.evaluate(&mut nonce, input, input_mac)?.0;
-            xs.push(x_table);
-
-            if self.is_full {
-                let y_table = y.get(idx).ok_or(EvalError::MissingYTablesError)?;
-                ys.push(y_table.evaluate(&mut nonce, input, input_mac)?.0);
-            }
+        for ((x_table, y_table), z_table) in self.x.iter().zip(self.y.iter()).zip(self.z.iter()) {
+            zs.push(z_table.evaluate(&mut nonce, input, input_mac)?.0);
+            xs.push(x_table.evaluate(&mut nonce, input, input_mac)?.0);
+            ys.push(y_table.evaluate(&mut nonce, input, input_mac)?.0);
         }
 
         let mut zs_inv = zs;
@@ -385,7 +358,7 @@ where
         }
 
         let mut macs = Vec::with_capacity(KAPPA);
-        for (idx, (x, z_inv)) in xs.into_iter().zip(zs_inv).enumerate() {
+        for ((x, y), z_inv) in xs.into_iter().zip(ys).zip(zs_inv) {
             if z_inv.is_zero() {
                 macs.push(EndoMac::from(Affine::identity()));
                 continue;
@@ -393,18 +366,13 @@ where
             // Use Jacobian coordinates, so x / z^2, y / z^3
             let z2 = z_inv.square();
             let x = x * z2;
+            let y = y * z_inv * z2;
 
-            let y = if self.is_full {
-                ys[idx] * z_inv * z2
-            } else {
-                // y^2 = x^3 + b, which has no solution for an x from a
-                // malformed table.
-                (x.square() * x + Config::COEFF_B)
-                    .sqrt()
-                    .ok_or(EvalError::InvalidMacPoint)?
-            };
-
-            macs.push(EndoMac::from(Affine::new_unchecked(x, y)));
+            let point = Affine::new_unchecked(x, y);
+            if !point.is_on_curve() {
+                return Err(EvalError::InvalidMacPoint);
+            }
+            macs.push(EndoMac::from(point));
         }
 
         let macs: [EndoMac<Config, Affine<Config>>; KAPPA] =
@@ -415,7 +383,7 @@ where
 }
 
 #[cfg(test)]
-fn test_field_mac_to_ec_mac<C, const KAPPA: usize>(is_full: bool, seed: u64)
+fn test_field_mac_to_ec_mac<C, const KAPPA: usize>(seed: u64)
 where
     C: GLVConfig + Clone,
     C: PSqModR,
@@ -453,15 +421,14 @@ where
     let garbling_table = Table::garble(
         &mut Nonce::new(),
         &mut rng,
-        Some((is_full, output_mac_key, Fq::from(42u64))),
+        Some((output_mac_key, Fq::from(42u64))),
         &input_mac_key,
     )
     .unwrap()
     .0;
     aes_ctr_clear_set();
     bit_adaptor_clear_set();
-    assert!(garbling_table.has_garbled_shape(is_full));
-    assert!(!garbling_table.has_garbled_shape(!is_full));
+    assert!(garbling_table.has_garbled_shape());
 
     let evaluated_output = garbling_table
         .evaluate(&mut Nonce::new(), &input, &input_mac)
@@ -471,36 +438,30 @@ where
     bit_adaptor_clear_set();
 
     for (expected, evaluated) in output_mac.iter().zip(evaluated_output.iter()) {
-        if **expected != **evaluated {
-            if !is_full {
-                assert_eq!(**expected, -**evaluated);
-            } else {
-                panic!()
-            }
-        }
+        assert_eq!(**expected, **evaluated);
     }
 }
 
 #[test]
 fn test_field_mac_to_ec_mac_g1() {
     for seed in 0..5 {
-        test_field_mac_to_ec_mac::<ark_bn254::g1::Config, KAPPA_A>(true, seed);
+        test_field_mac_to_ec_mac::<ark_bls12_381::g1::Config, KAPPA_A>(seed);
     }
     for seed in 0..5 {
-        test_field_mac_to_ec_mac::<ark_bn254::g1::Config, KAPPA_B>(false, seed);
+        test_field_mac_to_ec_mac::<ark_bls12_381::g1::Config, KAPPA_B>(seed);
     }
 }
 
 #[test]
 fn test_field_mac_to_ec_mac_g2() {
     for seed in 0..5 {
-        test_field_mac_to_ec_mac::<ark_bn254::g2::Config, KAPPA_B>(false, seed);
+        test_field_mac_to_ec_mac::<ark_bls12_381::g2::Config, KAPPA_B>(seed);
     }
 }
 
 #[cfg(test)]
 // Roundtrip serialisation and deserialisation of the table.
-fn test_serde_roundtrip<C, const KAPPA: usize>(is_full: bool)
+fn test_serde_roundtrip<C, const KAPPA: usize>()
 where
     C: GLVConfig + Clone,
     C: PSqModR,
@@ -533,7 +494,7 @@ where
     let original_table = Table::<C, KAPPA>::garble(
         &mut Nonce::new(),
         &mut rng,
-        Some((is_full, output_mac_key, Fq::from(42u64))),
+        Some((output_mac_key, Fq::from(42u64))),
         &input_mac_key,
     )
     .unwrap()
@@ -565,15 +526,15 @@ where
 
 #[test]
 fn test_A_serde_roundtrip() {
-    test_serde_roundtrip::<ark_bn254::g1::Config, KAPPA_A>(true);
+    test_serde_roundtrip::<ark_bls12_381::g1::Config, KAPPA_A>();
 }
 
 #[test]
 fn test_B_serde_roundtrip() {
-    test_serde_roundtrip::<ark_bn254::g2::Config, KAPPA_B>(false);
+    test_serde_roundtrip::<ark_bls12_381::g2::Config, KAPPA_B>();
 }
 
 #[test]
 fn test_C_serde_roundtrip() {
-    test_serde_roundtrip::<ark_bn254::g1::Config, KAPPA_B>(false);
+    test_serde_roundtrip::<ark_bls12_381::g1::Config, KAPPA_B>();
 }

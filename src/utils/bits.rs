@@ -1,4 +1,4 @@
-use ark_bn254::{Fq, Fq2, Fr};
+use ark_bls12_381::{Fq, Fq2, Fr};
 use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField};
 use std::{
     ops::{Add, Mul, MulAssign},

@@ -13,9 +13,9 @@ pub mod bivariate;
 pub(crate) mod conditional_reveal;
 pub(crate) mod digit_adaptor;
 pub mod field_mac_to_ec_mac;
-pub(crate) mod g2_subgroup_check;
 pub mod groth16_verifier;
 pub mod keys;
+pub(crate) mod subgroup_check;
 
 pub trait Circuit<InputValue, InputMac, OutputValue, OutputMac>: Sized
 where

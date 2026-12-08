@@ -50,14 +50,10 @@ pub enum InputError {
 
 #[derive(Error, Debug)]
 pub enum EvalError {
-    #[error("There was more than one collision in decoding.")]
-    DecodingError,
     #[error("Invalid plaintext for {0}::decrypt")]
     DecryptionError(&'static str),
     #[error("Could not reconstruct GroupMac from DigitMac.")]
     DigitMacReconstructionError,
-    #[error("Missing y tables for field_mac_to_ec_mac.")]
-    MissingYTablesError,
     #[error("Input is the doubling point of field_mac_to_ec_mac replica {0}.")]
     DoublingInput(usize),
     #[error("Missing global identifier in {0}")]

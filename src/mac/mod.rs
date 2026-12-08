@@ -1,6 +1,6 @@
 use std::{marker::PhantomData, ops::Neg};
 
-use ark_bn254::{Fq, Fq2, Fr};
+use ark_bls12_381::{Fq, Fq2, Fr};
 use ark_ff::UniformRand;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use derive_more::Deref;

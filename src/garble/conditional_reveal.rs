@@ -3,9 +3,9 @@
 //!
 //! When evaluated on an input != one and its MAC, it returns the `secret`.
 
-use ark_bn254::{Bn254, Fq, Fq12, Fr, G1Affine, G2Affine, g2::Config as G2Config};
-use ark_ec::{AffineRepr, pairing::Pairing, scalar_mul::glv::GLVConfig};
-use ark_ff::{AdditiveGroup, BigInteger, Field, Fp12, PrimeField, batch_inversion};
+use ark_bls12_381::{Bls12_381, Fq, Fq12, Fr, G1Affine, G2Affine, g2::Config as G2Config};
+use ark_ec::{AffineRepr, pairing::Pairing};
+use ark_ff::{AdditiveGroup, Field, Fp12, PrimeField, Zero, batch_inversion};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 
 use crate::{
@@ -14,11 +14,7 @@ use crate::{
         MacKey,
         endo::{ENDO_SIZE, Endo, EndoMacKeyFq12, EndoMacKeyG1, EndoScalar, IteratedEndoMacFq12},
     },
-    utils::{
-        aes_hash::LEN_PER_BASE_ELEM,
-        error::{EvalError, GarbleError},
-        try_unwrap_single,
-    },
+    utils::error::{EvalError, GarbleError},
 };
 
 /// Input is a single P::TargetField
@@ -30,7 +26,7 @@ pub(crate) type Output = Fq;
 
 /// e(G, h)^(2^i) for each bit of Fr, so that e(kG, h) is one `pow_with_table`.
 fn target_powers_of_two(h: G2Affine) -> Vec<Fq12> {
-    let mut power = Bn254::pairing(G1Affine::generator(), h).0;
+    let mut power = Bls12_381::pairing(G1Affine::generator(), h).0;
     let mut powers = Vec::with_capacity(Fr::MODULUS_BIT_SIZE as usize);
     for _ in 0..Fr::MODULUS_BIT_SIZE {
         powers.push(power);
@@ -48,10 +44,8 @@ pub struct Table<const KAPPA: usize> {
 impl<const KAPPA: usize> Table<KAPPA> {
     /// Derives the conditional reveal input_mac_key.
     ///
-    /// # Panics
-    ///
-    /// Panics if verifier_key.c == Fq12::ZERO, since `c` must be in the
-    /// multiplicative subgroup of Fq12.
+    /// Returns [`GarbleError::DegenerateVerifierKey`] if `verifier_key.c` is
+    /// zero, since `c` must be in the multiplicative subgroup of `Fq12`.
     pub(crate) fn groth16_input_mac_key<const N: usize>(
         verifier_key: &groth16_verifier::VerifierKey<N>,
         pairing_output_mac_key: &[EndoMacKeyFq12; KAPPA],
@@ -75,7 +69,7 @@ impl<const KAPPA: usize> Table<KAPPA> {
             .enumerate()
         {
             // All these MAC keys use the same phi
-            let phi: EndoScalar<G2Config> = C.phi.clone().into();
+            let phi: EndoScalar<G2Config> = C.phi.into();
             let C_k_scalar = C
                 .k_scalar
                 .ok_or(GarbleError::MissingKScalar("C"))?
@@ -104,14 +98,14 @@ impl<const KAPPA: usize> Table<KAPPA> {
 
             #[cfg(test)]
             {
-                use ark_bn254::{Bn254, G1Projective};
+                use ark_bls12_381::{Bls12_381, G1Projective};
                 use ark_ec::{CurveGroup, pairing::Pairing};
 
-                assert_eq!(C_k_H1, Bn254::pairing(C.k, verifier_key.H1).0);
+                assert_eq!(C_k_H1, Bls12_381::pairing(C.k, verifier_key.H1).0);
                 let xG_k: G1Projective = x_G_output_mac_keys.iter().map(|keys| keys[i].k).sum();
                 assert_eq!(
                     k,
-                    Bn254::multi_pairing(
+                    Bls12_381::multi_pairing(
                         vec![C.k, xG_k.into_affine()],
                         vec![verifier_key.H1, verifier_key.H2]
                     )
@@ -140,46 +134,6 @@ impl<const KAPPA: usize> Table<KAPPA> {
         // `c_ec_mac_key` are fixed arrays of size `KAPPA`.
         Ok(key.try_into().unwrap_or_else(|_| panic!()))
     }
-
-    pub(crate) fn hash_packed_phis<I, C: GLVConfig>(phis: I) -> Fq
-    where
-        I: IntoIterator<Item = EndoScalar<C>>,
-        I::IntoIter: DoubleEndedIterator,
-    {
-        let packed_phis = EndoScalar::<C>::pack(phis);
-        hash_to_fq(&packed_phis.into_bigint().to_bytes_le())
-    }
-}
-
-/// expand_message_xmd with blake3 and an empty DST, reduced into `Fq`. This is
-/// ark-ff's `DefaultFieldHasher<blake3::Hasher>`, whose zero pad is
-/// `LEN_PER_BASE_ELEM` bytes rather than the hash block size.
-fn hash_to_fq(msg: &[u8]) -> Fq {
-    // The empty DST, then its length.
-    const DST: [u8; 1] = [0];
-    let b0 = blake3::Hasher::new()
-        .update(&[0; LEN_PER_BASE_ELEM])
-        .update(msg)
-        .update(&(LEN_PER_BASE_ELEM as u16).to_be_bytes())
-        .update(&[0])
-        .update(&DST)
-        .finalize();
-    let b1 = blake3::Hasher::new()
-        .update(b0.as_bytes())
-        .update(&[1])
-        .update(&DST)
-        .finalize();
-    let b0_xor_b1: [u8; 32] = std::array::from_fn(|i| b0.as_bytes()[i] ^ b1.as_bytes()[i]);
-    let b2 = blake3::Hasher::new()
-        .update(&b0_xor_b1)
-        .update(&[2])
-        .update(&DST)
-        .finalize();
-
-    let mut uniform_bytes = [0; 64];
-    uniform_bytes[..32].copy_from_slice(b1.as_bytes());
-    uniform_bytes[32..].copy_from_slice(b2.as_bytes());
-    Fq::from_be_bytes_mod_order(&uniform_bytes[..LEN_PER_BASE_ELEM])
 }
 
 impl<const KAPPA: usize> Table<KAPPA> {
@@ -189,84 +143,49 @@ impl<const KAPPA: usize> Table<KAPPA> {
         Self { one_mac, enc_s }
     }
 
-    /// This method takes in four InputMac's. Each InputMac is a sequence of
-    /// [EndoMac; KAPPA_B].
-    ///
-    /// For each position `i` in KAPPA_B, we check for a match with the one_mac
-    /// in at least one of the InputMac's.
-    ///
-    /// If none of the InputMac's matches the one_mac at a given `i`, we can
-    /// recover phi_i using one of the InputMac's.
-    ///
-    /// Returns `None` when the input is one, so nothing is revealed.
+    /// Evaluates the conditional reveal gadget on `input` and its iterated
+    /// `input_mac`. Returns `None` when `input == 1`, so nothing is revealed;
+    /// otherwise recovers the endoscalars and unmasks the secret.
     pub(crate) fn evaluate(
         &self,
         input: &Input,
-        input_macs: &[InputMac<KAPPA>],
+        input_mac: &InputMac<KAPPA>,
     ) -> Result<Option<Output>, EvalError> {
-        let phis = EndoScalar::<G2Config>::iter();
-        let input_exp = if *input == Fq12::ONE {
-            vec![Fq12::ONE]
-        } else {
-            // Precompute the powers of input
-            let mut input_exp = vec![Fq12::ZERO; ENDO_SIZE];
+        if *input == Fq12::ONE {
+            if self
+                .one_mac
+                .iter()
+                .zip(input_mac.iter())
+                .all(|(one, mac)| !one.is_zero() && **one == **mac)
+            {
+                return Ok(None);
+            }
+            return Err(EvalError::MalformedTable);
+        }
 
-            input_exp
-                .iter_mut()
-                .zip(phis.iter())
-                .for_each(|(input_exp, phi)| *input_exp = phi.endo(*input));
+        let phis = EndoScalar::<G2Config>::ALL;
+        let input_exp: [Fq12; ENDO_SIZE] = std::array::from_fn(|i| phis[i].endo(*input));
 
-            input_exp
-        };
-
-        // If none of the input_macs is equal to one_mac, we can recover the `phi`s of
-        // the input_mac_key in the following way:
-        // - one_mac   = 1 ^ {phi_i} * k_i
-        // - input_mac = input ^ {phi_i} * k_i
+        // - one_mac   = 1^{phi_i} * k_i
+        // - input_mac = input^{phi_i} * k_i
         // - input_mac / one_mac = input^{phi_i}
         let mut one_inv: Vec<_> = self.one_mac.value.iter().map(|v| **v).collect();
         batch_inversion(&mut one_inv);
 
-        let input_mac_div_one = input_macs
-            .iter()
-            .map(|input_mac| {
-                input_mac
-                    .iter()
-                    .zip(one_inv.iter())
-                    .map(|(mac, one_inv)| **mac * one_inv)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-
         // For each input^{phi_i}, brute force the `phi`. This is efficient
         // because there are only seven possible values of `phi`.
         let mut recovered_phis = Vec::with_capacity(KAPPA);
-        (0..KAPPA).for_each(|idx| {
-            let find_position = |val: Fq12| input_exp.iter().position(|&x| x == val);
-            let input_mac_div_one_slice =
-                input_mac_div_one.iter().map(|mac| find_position(mac[idx]));
-            let phi = try_unwrap_single(input_mac_div_one_slice);
-
-            recovered_phis.push(phi);
-        });
-
-        let phis = if recovered_phis.iter().all(Option::is_some) {
-            recovered_phis
+        for (mac, one_inv) in input_mac.iter().zip(&one_inv) {
+            let ratio = **mac * *one_inv;
+            let idx = input_exp
                 .iter()
-                // This unwrap cannot fail because all the recovered `phi`s are
-                // guaranteed to be `Some(usize)` in this `if` branch.
-                .map(|&idx| phis[idx.unwrap()].clone())
-                .collect()
-        } else {
-            EndoScalar::<G2Config>::decode(&recovered_phis)?
-        };
-
-        if *input == Fq12::ONE && phis.iter().all(|phi| matches!(phi, EndoScalar::Zero(_))) {
-            return Ok(None);
+                .position(|&x| x == ratio)
+                .ok_or(EvalError::MalformedTable)?;
+            recovered_phis.push(phis[idx]);
         }
 
         // Recover the secret using the phis.
-        let secret = self.enc_s - Self::hash_packed_phis(phis);
+        let secret = self.enc_s - EndoScalar::hash_packed(recovered_phis);
         Ok(Some(secret))
     }
 }
@@ -288,12 +207,11 @@ fn test_conditional_reveal_valid() {
     let input_mac_key = InputMacKey::random_key(&mut rng);
     let input_mac = input_mac_key.encode(&input);
 
-    let enc_s = secret
-        + Table::<KAPPA_B>::hash_packed_phis(input_mac_key.iter().map(|key| key.phi.clone()));
+    let enc_s = secret + EndoScalar::hash_packed(input_mac_key.iter().map(|key| key.phi));
 
     let table = Table::<KAPPA_B>::garble(enc_s, &input_mac_key);
 
-    let output = table.evaluate(&input, &[input_mac]).unwrap();
+    let output = table.evaluate(&input, &input_mac).unwrap();
 
     assert_eq!(output, None);
 }
@@ -315,12 +233,11 @@ fn test_conditional_reveal_invalid() {
     let input_mac_key = InputMacKey::random_key(&mut rng);
     let input_mac = input_mac_key.encode(&input);
 
-    let enc_s = secret
-        + Table::<KAPPA_B>::hash_packed_phis(input_mac_key.iter().map(|key| key.phi.clone()));
+    let enc_s = secret + EndoScalar::hash_packed(input_mac_key.iter().map(|key| key.phi));
 
     let table = Table::<KAPPA_B>::garble(enc_s, &input_mac_key);
 
-    let output = table.evaluate(&input, &[input_mac]).unwrap();
+    let output = table.evaluate(&input, &input_mac).unwrap();
 
     assert_eq!(output, Some(secret));
 }
@@ -339,5 +256,5 @@ fn test_target_powers_of_two() {
     let point = G1Affine::generator() * scalar;
 
     let pairing = Fq12::pow_with_table(&target_powers_of_two(h), scalar.into_bigint()).unwrap();
-    assert_eq!(pairing, Bn254::pairing(point, h).0);
+    assert_eq!(pairing, Bls12_381::pairing(point, h).0);
 }

@@ -2,7 +2,7 @@ use argo::{
     garble::groth16_verifier::{Input, InputBits, VerifierKey, evaluate, garble},
     mac::MacKey,
 };
-use ark_bn254::{Bn254, G1Affine, G2Affine};
+use ark_bls12_381::{Bls12_381, G1Affine, G2Affine};
 use ark_ec::{AffineRepr, pairing::Pairing};
 use ark_ff::UniformRand;
 use ark_std::rand::{SeedableRng, rngs::StdRng};
@@ -22,7 +22,7 @@ fn amortised_garble(c: &mut Criterion) {
         G1: [G1Affine::rand(&mut rng)],
         H1: G2Affine::rand(&mut rng),
         H2: G2Affine::rand(&mut rng),
-        c: Bn254::pairing(G1Affine::rand(&mut rng), G2Affine::generator()).0,
+        c: Bls12_381::pairing(G1Affine::rand(&mut rng), G2Affine::generator()).0,
     };
 
     let mut garble_group = c.benchmark_group("amortised-garble");

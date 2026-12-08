@@ -1,37 +1,31 @@
 //! Since the endoscalar assumes existence of sixth roots of unity, this works
 //! only for curves with j-invariant = 0.
 //!
-//! Here, we fix the implementation to be for Bn254.
+//! Here, we fix the implementation to be for Bls12_381.
 
 use std::{marker::PhantomData, ops::Neg};
 
-use ark_bn254::{Bn254, Fq, Fq12, Fr, g1, g2};
+use ark_bls12_381::{Bls12_381, Fq, Fq12, Fr, g1, g2};
 use ark_ec::{
     AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup,
     pairing::Pairing,
     scalar_mul::glv::GLVConfig,
     short_weierstrass::{Affine, Projective},
 };
-use ark_ff::{BigInt, Field, UniformRand};
+use ark_ff::{BigInt, BigInteger, Field, PrimeField, UniformRand};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::rand::Rng;
 use derive_more::Deref;
 use rand_core::CryptoRngCore;
 
 use crate::{
-    garble::{bivariate::Poly, groth16_verifier::KAPPA_B},
+    garble::bivariate::Poly,
     mac::{IteratedMac, Mac, MacKey, Random, RandomFromPhi},
-    utils::{
-        bits::pow_n_lincomb,
-        constants::{G1_P_SQ_MOD_R, G2_P_SQ_MOD_R},
-        error::EvalError,
-        group::get_curve_point_not_in_g2,
-    },
+    utils::{aes_hash::LEN_PER_BASE_ELEM, bits::pow_n_lincomb, constants::P_SQ_MOD_R},
 };
 
 pub(crate) const ENDO_SIZE: usize = 7;
 
-#[derive(Clone, Copy)]
 pub enum EndoScalar<G> {
     Zero(PhantomData<G>),
     One(PhantomData<G>),
@@ -41,6 +35,14 @@ pub enum EndoScalar<G> {
     Five(PhantomData<G>),
     NegInf(PhantomData<G>),
 }
+
+impl<G> Clone for EndoScalar<G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<G> Copy for EndoScalar<G> {}
 
 impl<G> Default for EndoScalar<G> {
     fn default() -> Self {
@@ -108,13 +110,13 @@ pub trait PSqModR: GLVConfig {
 
 impl PSqModR for g1::Config {
     fn p_sq_mod_r() -> Self::ScalarField {
-        *G1_P_SQ_MOD_R
+        *P_SQ_MOD_R
     }
 }
 
 impl PSqModR for g2::Config {
     fn p_sq_mod_r() -> Self::ScalarField {
-        *G2_P_SQ_MOD_R
+        *P_SQ_MOD_R
     }
 }
 
@@ -242,16 +244,28 @@ where
 }
 
 impl<G: GLVConfig> EndoScalar<G> {
-    pub(crate) fn iter() -> Vec<Self> {
-        vec![
-            EndoScalar::Zero(PhantomData),
-            EndoScalar::One(PhantomData),
-            EndoScalar::Two(PhantomData),
-            EndoScalar::Three(PhantomData),
-            EndoScalar::Four(PhantomData),
-            EndoScalar::Five(PhantomData),
-            EndoScalar::NegInf(PhantomData),
-        ]
+    pub(crate) const ALL: [Self; ENDO_SIZE] = [
+        EndoScalar::Zero(PhantomData),
+        EndoScalar::One(PhantomData),
+        EndoScalar::Two(PhantomData),
+        EndoScalar::Three(PhantomData),
+        EndoScalar::Four(PhantomData),
+        EndoScalar::Five(PhantomData),
+        EndoScalar::NegInf(PhantomData),
+    ];
+
+    /// Multiplicative inverse in the 6th-root-of-unity subgroup (`None` for
+    /// `NegInf`, which maps every point to the identity).
+    pub(crate) fn inverse(&self) -> Option<Self> {
+        match self {
+            Self::Zero(_) => Some(Self::Zero(PhantomData)),
+            Self::One(_) => Some(Self::Five(PhantomData)),
+            Self::Two(_) => Some(Self::Four(PhantomData)),
+            Self::Three(_) => Some(Self::Three(PhantomData)),
+            Self::Four(_) => Some(Self::Two(PhantomData)),
+            Self::Five(_) => Some(Self::One(PhantomData)),
+            Self::NegInf(_) => None,
+        }
     }
 
     fn from_u8(value: u8) -> Self {
@@ -290,63 +304,45 @@ impl<G: GLVConfig> EndoScalar<G> {
         )
     }
 
-    fn mod_sum(endoscalars: &[Self]) -> Self {
-        let sum = endoscalars
-            .iter()
-            .map(|phi| phi.as_u8() as usize)
-            .sum::<usize>();
-        Self::from_u8((sum % ENDO_SIZE) as u8)
+    pub(crate) fn hash_packed<I>(endoscalars: I) -> Fq
+    where
+        I: IntoIterator<Item = Self>,
+        I::IntoIter: DoubleEndedIterator,
+    {
+        let packed = Self::pack(endoscalars);
+        hash_to_fq(&packed.into_bigint().to_bytes_le())
     }
 }
 
-impl<G> EndoScalar<G>
-where
-    G: GLVConfig + Clone,
-{
-    fn neg(&self) -> Self {
-        let modulus = ENDO_SIZE as u8;
-        Self::from_u8((modulus - self.as_u8()) % modulus)
-    }
+/// expand_message_xmd with blake3 and an empty DST, reduced into `Fq`. This is
+/// ark-ff's `DefaultFieldHasher<blake3::Hasher>`, whose zero pad is
+/// `LEN_PER_BASE_ELEM` bytes rather than the hash block size.
+fn hash_to_fq(msg: &[u8]) -> Fq {
+    // The empty DST, then its length.
+    const DST: [u8; 1] = [0];
+    let b0 = blake3::Hasher::new()
+        .update(&[0; LEN_PER_BASE_ELEM])
+        .update(msg)
+        .update(&(LEN_PER_BASE_ELEM as u16).to_be_bytes())
+        .update(&[0])
+        .update(&DST)
+        .finalize();
+    let b1 = blake3::Hasher::new()
+        .update(b0.as_bytes())
+        .update(&[1])
+        .update(&DST)
+        .finalize();
+    let b0_xor_b1: [u8; 32] = std::array::from_fn(|i| b0.as_bytes()[i] ^ b1.as_bytes()[i]);
+    let b2 = blake3::Hasher::new()
+        .update(&b0_xor_b1)
+        .update(&[2])
+        .update(&DST)
+        .finalize();
 
-    fn checksum(endoscalars: &[Self]) -> Self {
-        Self::neg(&Self::mod_sum(endoscalars))
-    }
-
-    pub(crate) fn sample_endoscalars_with_checksum<const N: usize>(
-        rng: &mut impl CryptoRngCore,
-    ) -> Vec<Self> {
-        let mut res = vec![Self::Zero(PhantomData); N];
-        res.iter_mut()
-            .take(N - 1)
-            .for_each(|res| *res = Self::random(rng));
-        res[N - 1] = Self::checksum(&res);
-
-        res
-    }
-
-    /// Recover a single missing endoscalar from a checksummed array.
-    pub(crate) fn decode(endoscalars: &[Option<usize>]) -> Result<Vec<Self>, EvalError> {
-        let mut result = vec![Self::Zero(PhantomData); KAPPA_B];
-
-        let mut missing_idx = vec![];
-        endoscalars.iter().enumerate().for_each(|(idx, phi)| {
-            if let Some(phi) = phi {
-                let phi = Self::from_u8(*phi as u8);
-                result[idx] = phi;
-            } else {
-                missing_idx.push(idx);
-            }
-        });
-
-        // The decoding can only fail in one idx
-        if missing_idx.len() > 1 {
-            return Err(EvalError::DecodingError);
-        }
-
-        result[missing_idx[0]] = Self::checksum(&result);
-
-        Ok(result)
-    }
+    let mut uniform_bytes = [0; 64];
+    uniform_bytes[..32].copy_from_slice(b1.as_bytes());
+    uniform_bytes[32..].copy_from_slice(b2.as_bytes());
+    Fq::from_be_bytes_mod_order(&uniform_bytes[..LEN_PER_BASE_ELEM])
 }
 
 #[derive(Clone, Copy, PartialEq, CanonicalSerialize, CanonicalDeserialize, Deref)]
@@ -434,7 +430,7 @@ impl RandomFromPhi<Affine<g1::Config>, EndoMacG1> for EndoMacKeyG1 {
         let k = (Projective::<g1::Config>::generator() * k_scalar).into_affine();
 
         Self {
-            phi: phi.clone(),
+            phi: *phi,
             k_scalar: Some(k_scalar),
             k,
         }
@@ -445,11 +441,12 @@ impl RandomFromPhi<Affine<g2::Config>, EndoMacG2> for EndoMacKeyG2 {
     type Phi = EndoScalar<g2::Config>;
 
     fn random_from_phi(rng: &mut impl CryptoRngCore, phi: &EndoScalar<g2::Config>) -> Self {
-        let k = get_curve_point_not_in_g2(rng);
+        let k_scalar = Fr::rand(rng);
+        let k = (Projective::<g2::Config>::generator() * k_scalar).into_affine();
 
         Self {
-            phi: phi.clone(),
-            k_scalar: None,
+            phi: *phi,
+            k_scalar: Some(k_scalar),
             k,
         }
     }
@@ -460,9 +457,9 @@ impl RandomFromPhi<Fq12, EndoMacFq12> for EndoMacKeyFq12 {
 
     fn random_from_phi(rng: &mut impl CryptoRngCore, phi: &EndoScalar<g2::Config>) -> Self {
         Self {
-            phi: phi.clone(),
+            phi: *phi,
             k_scalar: None,
-            k: Bn254::pairing(
+            k: Bls12_381::pairing(
                 Affine::<g1::Config>::rand(rng),
                 Affine::<g2::Config>::rand(rng),
             )
@@ -535,35 +532,23 @@ where
 
 #[test]
 fn test_endo() {
-    use ark_bn254::g1::Config as G;
     use ark_ec::CurveConfig;
     use ark_ff::{BigInteger, PrimeField};
 
-    {
-        let endo = -(G::LAMBDA.square());
+    let p = <<g1::Config as CurveConfig>::BaseField as PrimeField>::MODULUS;
+    let p_mod_r = Fr::from_le_bytes_mod_order(&p.to_bytes_le());
+    let p_sq = p_mod_r.square();
 
-        let r = <G as CurveConfig>::ScalarField::MODULUS.to_bits_le();
-        let r = <<G as CurveConfig>::BaseField as PrimeField>::BigInt::from_bits_le(&r);
-        let r = <<G as CurveConfig>::BaseField as PrimeField>::from_bigint(r).unwrap();
-
-        // This is p - r in Fp
-        let neg_r = -r;
-        let neg_r = neg_r.into_bigint().to_bits_le();
-        let neg_r = <<G as CurveConfig>::ScalarField as PrimeField>::BigInt::from_bits_le(&neg_r);
-
-        // This is p - r in Fr
-        let neg_r = <<G as CurveConfig>::ScalarField as PrimeField>::from_bigint(neg_r);
-        let p = neg_r.unwrap();
-        let p_sq = p.square();
-
-        assert_eq!(endo, p_sq);
-    }
+    assert_eq!(-g1::Config::LAMBDA, p_sq);
+    assert_eq!(-(g2::Config::LAMBDA.square()), p_sq);
+    assert_eq!(EndoScalar::<g1::Config>::omega_scalar(), p_sq);
+    assert_eq!(EndoScalar::<g2::Config>::omega_scalar(), p_sq);
 }
 
 #[test]
 fn test_gt_mac_commute() {
-    use ark_bn254::g1::Config as G;
-    use ark_bn254::{Bn254, G1Affine, G2Affine};
+    use ark_bls12_381::g1::Config as G;
+    use ark_bls12_381::{Bls12_381, G1Affine, G2Affine};
     use ark_ec::{AffineRepr, pairing::Pairing};
     use ark_std::rand::{SeedableRng, rngs::StdRng};
 
@@ -575,40 +560,18 @@ fn test_gt_mac_commute() {
     let g1_mac_key = EndoMacKey::<G, Affine<G>>::random_key(&mut rng);
     let g1_mac = g1_mac_key.encode(&point);
 
-    let gt_point = Bn254::pairing(point, G2Affine::generator()).0;
+    let gt_point = Bls12_381::pairing(point, G2Affine::generator()).0;
     let gt_mac_key = EndoMacKeyFq12 {
         phi: g1_mac_key.phi.into(),
         k_scalar: None,
-        k: Bn254::pairing(g1_mac_key.k, G2Affine::generator()).0,
+        k: Bls12_381::pairing(g1_mac_key.k, G2Affine::generator()).0,
     };
     let gt_mac = gt_mac_key.encode(&gt_point);
 
-    assert_eq!(*gt_mac, Bn254::pairing(*g1_mac, G2Affine::generator()).0)
-}
-
-#[test]
-/// Erasing any digit, including an erased 1 (whose recovery computes -6) and
-/// sums that overflow u8, must recover the original checksummed array.
-fn test_checksum_single_erasure() {
-    type E = EndoScalar<g2::Config>;
-
-    for digit in 0..ENDO_SIZE as u8 {
-        let mut original = vec![E::from_u8(6); KAPPA_B - 1];
-        original[0] = E::from_u8(digit);
-        original.push(E::checksum(&original));
-
-        for missing in 0..KAPPA_B {
-            let mut erased: Vec<_> = original
-                .iter()
-                .map(|phi| Some(phi.as_u8() as usize))
-                .collect();
-            erased[missing] = None;
-            assert!(
-                E::decode(&erased).unwrap() == original,
-                "digit {digit}, erased {missing}"
-            );
-        }
-    }
+    assert_eq!(
+        *gt_mac,
+        Bls12_381::pairing(*g1_mac, G2Affine::generator()).0
+    )
 }
 
 /// Each draw takes whole `u64`s from the RNG on every target, so a seed

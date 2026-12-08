@@ -26,9 +26,9 @@ impl<G: GLVConfig + Clone, const KAPPA: usize> From<DDHMacKey<G, KAPPA>>
 
         let mut endo_mac_keys = Vec::with_capacity(KAPPA);
 
-        val.phis.iter().zip(ks.iter()).for_each(|(phi, &k)| {
+        val.phis.iter().zip(ks.iter()).for_each(|(&phi, &k)| {
             let endo_mac_key = EndoMacKey {
-                phi: phi.clone(),
+                phi,
                 k_scalar: None,
                 k,
             };

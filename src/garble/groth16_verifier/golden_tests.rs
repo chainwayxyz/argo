@@ -2,7 +2,7 @@
 //! sampling, nonce order or serialization fails here, before garblers and
 //! evaluators running different versions disagree on an instance.
 
-use ark_bn254::{Bn254, G1Affine, G2Affine};
+use ark_bls12_381::{Bls12_381, G1Affine, G2Affine};
 use ark_ec::{AffineRepr, pairing::Pairing};
 use ark_serialize::CanonicalSerialize;
 use ark_std::UniformRand;
@@ -15,7 +15,7 @@ fn verifier_key<const N: usize>(seed: u8) -> VerifierKey<N> {
         G1: std::array::from_fn(|_| G1Affine::rand(&mut rng)),
         H1: G2Affine::rand(&mut rng),
         H2: G2Affine::rand(&mut rng),
-        c: Bn254::pairing(G1Affine::rand(&mut rng), G2Affine::generator()).0,
+        c: Bls12_381::pairing(G1Affine::rand(&mut rng), G2Affine::generator()).0,
     }
 }
 
@@ -38,8 +38,8 @@ fn golden_instance_hashes() {
     assert_eq!(
         hashes,
         [
-            "8ab6ed88de5790fa6e2bc329349169a08d69df46711a6e73b423e41f19611fa9",
-            "55d654e6eec81543e865d358765d113548bedf06c696a991a1b9e5581c82e1d5",
+            "62333060315e370020c6d6247785501c5d34c653e847937a049bde21eb3e5a1d",
+            "feecd468673b548977f5a01c06068f04081bd8efee0106b5bbffc366205d6b51",
         ]
     );
 }
@@ -72,8 +72,8 @@ fn golden_instance_hashes_without_garbled_inputs() {
     assert_eq!(
         hashes,
         [
-            "464f6cc0f93d18afc1ec19d84c20e4a41ef8791fe3b369c300a23bcca5ee6d86",
-            "e4d63ffd7f546b3133b2b1e599878c2d8e9fb79e9fe36ac69b69f16f981cda6d",
+            "de5c310e509bb4c32d29b45f024aa5d3d020e3d2c6ac4886901837f027f70af2",
+            "5f099a2673f4cda1f1e9b5984e364da595328dc1e30388ccd74733183b4069e5",
         ]
     );
 }

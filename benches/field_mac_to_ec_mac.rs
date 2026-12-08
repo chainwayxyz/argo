@@ -14,13 +14,13 @@ use argo::{
         group::FromLeBytesModOrder,
     },
 };
-use ark_bn254::{Fq, g1, g2};
+use ark_bls12_381::{Fq, g1, g2};
 use ark_ec::{scalar_mul::glv::GLVConfig, short_weierstrass::Affine};
 use ark_ff::{Field, UniformRand};
 use ark_std::rand::{SeedableRng, rngs::StdRng};
 use criterion::{Criterion, criterion_group, criterion_main};
 
-fn field_mac_to_ec_mac<Config, const KAPPA: usize>(is_full: bool, c: &mut Criterion)
+fn field_mac_to_ec_mac<Config, const KAPPA: usize>(c: &mut Criterion)
 where
     Config: GLVConfig + Clone + PSqModR,
     Config::BaseField: Field<BasePrimeField = Fq>
@@ -49,7 +49,7 @@ where
             field_mac_to_ec_mac::Table::garble(
                 &mut Nonce::new(),
                 &mut rng,
-                Some((is_full, output_mac_key.clone(), Fq::from(42u64))),
+                Some((output_mac_key.clone(), Fq::from(42u64))),
                 &input_mac_key,
             )
             .unwrap();
@@ -60,7 +60,7 @@ where
     let table = field_mac_to_ec_mac::Table::garble(
         &mut Nonce::new(),
         &mut rng,
-        Some((is_full, output_mac_key.clone(), Fq::from(42u64))),
+        Some((output_mac_key.clone(), Fq::from(42u64))),
         &input_mac_key,
     )
     .unwrap()
@@ -86,25 +86,19 @@ where
     let expected_output_mac = output_mac_key.encode(&input_point);
 
     for (expected, evaluated) in expected_output_mac.iter().zip(evaluated_output_mac.iter()) {
-        if **expected != **evaluated {
-            if !is_full {
-                assert_eq!(**expected, -**evaluated);
-            } else {
-                panic!()
-            }
-        }
+        assert_eq!(**expected, **evaluated);
     }
 }
 
 fn bench_groth16_curve_points(c: &mut Criterion) {
     // proof.A
-    field_mac_to_ec_mac::<g1::Config, KAPPA_A>(true, c);
+    field_mac_to_ec_mac::<g1::Config, KAPPA_A>(c);
 
     // proof.B
-    field_mac_to_ec_mac::<g2::Config, KAPPA_B>(false, c);
+    field_mac_to_ec_mac::<g2::Config, KAPPA_B>(c);
 
     // proof.C
-    field_mac_to_ec_mac::<g1::Config, KAPPA_B>(false, c);
+    field_mac_to_ec_mac::<g1::Config, KAPPA_B>(c);
 }
 
 criterion_group!(benches, bench_groth16_curve_points);

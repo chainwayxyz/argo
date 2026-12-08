@@ -20,12 +20,12 @@
 
 use std::{any::type_name, marker::PhantomData};
 
-use ark_bn254::Fq;
+use ark_bls12_381::Fq;
 use ark_ff::{BigInteger, PrimeField};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 
 #[cfg(test)]
-use ark_bn254::Fr;
+use ark_bls12_381::Fr;
 #[cfg(test)]
 use ark_std::rand::{SeedableRng, rngs::StdRng};
 

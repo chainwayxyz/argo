@@ -145,12 +145,12 @@ where
 
 #[test]
 fn test_digit_mac_adaptor_fq() {
-    use ark_bn254::Fq;
+    use ark_bls12_381::Fq;
     test_digit_mac_adaptor::<Fq>();
 }
 
 #[test]
 fn test_digit_mac_adaptor_fp2() {
-    use ark_bn254::Fq2;
+    use ark_bls12_381::Fq2;
     test_digit_mac_adaptor::<Fq2>();
 }

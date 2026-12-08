@@ -290,17 +290,17 @@ where
 
 #[test]
 fn test_fr() {
-    test_bytes_to_group_adaptor::<ark_bn254::Fr>();
+    test_bytes_to_group_adaptor::<ark_bls12_381::Fr>();
 }
 
 #[test]
 fn test_fq() {
-    test_bytes_to_group_adaptor::<ark_bn254::Fq>();
+    test_bytes_to_group_adaptor::<ark_bls12_381::Fq>();
 }
 
 #[test]
 fn test_fq2() {
-    test_bytes_to_group_adaptor::<ark_bn254::Fq2>();
+    test_bytes_to_group_adaptor::<ark_bls12_381::Fq2>();
 }
 
 /// Every table has the same counters and a `G` leaves its top bits zero, so
@@ -308,7 +308,7 @@ fn test_fq2() {
 /// hidden label match across tables and one guess of it checks all of them.
 #[test]
 fn keystream_depends_on_table_gid() {
-    use ark_bn254::Fq;
+    use ark_bls12_381::Fq;
     use ark_ff::AdditiveGroup;
 
     let label = Bit16ByteMac([1; 16]);

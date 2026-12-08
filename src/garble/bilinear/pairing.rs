@@ -2,13 +2,12 @@
 
 use core::panic;
 
-use ark_bn254::{Fq12, Fr, g1, g2};
-use ark_ec::{AffineRepr, CurveGroup, PrimeGroup, short_weierstrass::Affine};
+use ark_bls12_381::{Fq12, Fr, g1, g2};
+use ark_ec::{AffineRepr, short_weierstrass::Affine};
 use ark_ff::{AdditiveGroup, Field, PrimeField};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 #[cfg(test)]
 use ark_std::UniformRand;
-use num_bigint::BigInt;
 use rand_core::CryptoRngCore;
 
 #[cfg(test)]
@@ -21,15 +20,8 @@ use crate::{
         endo::{EndoMacKeyFq12, EndoMacKeyG1, EndoScalar, IteratedEndoMacFq12, IteratedEndoMacG1},
         group::GroupMac,
     },
-    utils::{
-        bits::pow_n_lincomb,
-        constants::{R_MUL_COFACTOR_GENERATOR, TARGET_GENERATOR_POW_2},
-        error::GarbleError,
-    },
+    utils::{bits::pow_n_lincomb, constants::TARGET_GENERATOR_POW_2, error::GarbleError},
 };
-
-// This works only up to KAPPA_B = 65;
-pub(crate) const GENERATOR_EXPONENT: usize = 3;
 
 pub(crate) type Input = (Affine<g1::Config>, Affine<g2::Config>);
 pub(crate) type InputMacKey = ([EndoMacKeyG1; KAPPA_A], DDHMacKey<g2::Config, KAPPA_B>);
@@ -43,7 +35,7 @@ impl Mac<Input> for InputMac {
 
     #[cfg(test)]
     fn random_input(rng: &mut impl CryptoRngCore) -> Input {
-        use ark_bn254::{G1Affine, G2Affine};
+        use ark_bls12_381::{G1Affine, G2Affine};
 
         (G1Affine::rand(rng), G2Affine::rand(rng))
     }
@@ -97,9 +89,9 @@ impl Table {
 
         // Build output_mac_key
         let mut output_mac_key = Vec::with_capacity(KAPPA_B);
-        for (phi, k_val) in B_mac_key.phis.iter().zip(output_ks.iter()) {
+        for (&phi, k_val) in B_mac_key.phis.iter().zip(output_ks.iter()) {
             output_mac_key.push(EndoMacKeyFq12 {
-                phi: phi.clone(),
+                phi,
                 k_scalar: None,
                 k: *k_val,
             });
@@ -136,81 +128,6 @@ impl Table {
         let output_mac = self.0.evaluate(A, &S, B_mac)?;
 
         Ok(output_mac.into())
-    }
-}
-
-/// FIXME: This test takes a very long time to run.
-#[allow(unused)]
-fn test_generator() {
-    use crate::mac::endo::Endo;
-    use num_bigint::Sign;
-
-    // # E'/Fp2 = n = h * r
-    // Prime factors of h = 21888242871839275222246405745257275088844257914179612981679871602714643921549
-    let prime_factors = [
-        BigInt::from(10069),
-        BigInt::from(5864401),
-        // 1875725156269
-        BigInt::new(Sign::Plus, vec![3119415213, 436]),
-        // 197620364512881247228717050342013327560683201906968909
-        BigInt::new(
-            Sign::Plus,
-            vec![
-                2383251789, 2607680309, 252471992, 3923425572, 1462367600, 135217,
-            ],
-        ),
-    ];
-
-    // Check: (n / p_k) * G = G'_k != 0
-    let g_ks = (0..4).map(|skip_idx| {
-        let scalar = prime_factors
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != skip_idx)
-            .map(|(_, factor)| factor)
-            .product::<BigInt>();
-        let g_k = R_MUL_COFACTOR_GENERATOR.mul_bigint(scalar.to_u64_digits().1);
-        assert_ne!(g_k, Affine::<g2::Config>::identity());
-        g_k
-    });
-
-    // Check: for all (i != j in KAPPA_B) that (phi + psi) i G'_k != (phi' + psi') j G'_k
-    for g_k in g_ks {
-        for i in 0..KAPPA_B {
-            let i_g_k = g_k.mul_bigint(
-                BigInt::from(GENERATOR_EXPONENT)
-                    .pow(i as u32)
-                    .to_u64_digits()
-                    .1,
-            );
-            for j in (i + 1)..KAPPA_B {
-                let j_g_k = g_k.mul_bigint(
-                    BigInt::from(GENERATOR_EXPONENT)
-                        .pow(j as u32)
-                        .to_u64_digits()
-                        .1,
-                );
-                for phi in EndoScalar::<g2::Config>::iter() {
-                    for psi in EndoScalar::<g2::Config>::iter() {
-                        for phi_prime in EndoScalar::<g2::Config>::iter() {
-                            for psi_prime in EndoScalar::<g2::Config>::iter() {
-                                let lhs =
-                                    psi.endo(i_g_k.into_affine()) + phi.endo(i_g_k.into_affine());
-                                let rhs = psi_prime.endo(j_g_k.into_affine())
-                                    + phi_prime.endo(j_g_k.into_affine());
-
-                                let lhs: Affine<g2::Config> = lhs.into();
-                                let rhs: Affine<g2::Config> = rhs.into();
-
-                                if !lhs.is_zero() || !rhs.is_zero() {
-                                    assert_ne!(lhs, rhs);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
