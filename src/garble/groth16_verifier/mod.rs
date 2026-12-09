@@ -509,7 +509,7 @@ impl<const N: usize> Table<N> {
 
         // Sample x uniformly at random
         let x = Fr::rand(rng);
-        let a_ec_mac_key = a_ec_mac_key(rng, x);
+        let a_ec_mac_key = a_ec_mac_key(rng, x)?;
         let (b_ddh_mac_key, b_ec_mac_key) = b_mac_key(rng, x, *rs);
 
         // Garbling table for the pairing e(A, B). It uses a_ec_mac_key,

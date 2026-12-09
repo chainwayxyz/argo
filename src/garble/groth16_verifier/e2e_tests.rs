@@ -141,7 +141,7 @@ fn garbler_keys<const N: usize>(seed: u64) -> GarblerKeys {
     GID::random(&mut rng);
     let rs: [Fr; KAPPA_B] = std::array::from_fn(|_| Fr::rand(&mut rng));
     let x = Fr::rand(&mut rng);
-    let a = a_ec_mac_key(&mut rng, x).to_vec();
+    let a = a_ec_mac_key(&mut rng, x).unwrap().to_vec();
     let (ddh, b) = b_mac_key(&mut rng, x, rs);
     let c = ddh
         .phis

@@ -13,9 +13,10 @@ use crate::{
         ddh::DDHMacKey,
         endo::{ENDO_SIZE, EndoMacKey, EndoScalar, PSqModR},
     },
+    utils::error::GarbleError,
 };
 
-fn derive_phis_from_x(x: Fr) -> [EndoScalar<g1::Config>; KAPPA_A] {
+fn derive_phis_from_x(x: Fr) -> Result<[EndoScalar<g1::Config>; KAPPA_A], GarbleError> {
     let phi_components = |z: u8| match z {
         0 => (0, 0),
         1 => (1, 0),
@@ -81,18 +82,20 @@ fn derive_phis_from_x(x: Fr) -> [EndoScalar<g1::Config>; KAPPA_A] {
         b = v / ENDO_SIZE;
     }
 
-    debug_assert!(a.is_zero() && b.is_zero());
+    if !a.is_zero() || !b.is_zero() {
+        return Err(GarbleError::ScalarRecodingOverflow);
+    }
 
     // This unwrap cannot fail since `endoscalars` was constructed in a for
     // loop ranging from 0..KAPPA_A.
-    endoscalars.try_into().unwrap_or_else(|_| panic!())
+    Ok(endoscalars.try_into().unwrap_or_else(|_| panic!()))
 }
 
 pub(crate) fn a_ec_mac_key(
     rng: &mut impl CryptoRngCore,
     x: Fr,
-) -> [EndoMacKey<g1::Config, Affine<g1::Config>>; KAPPA_A] {
-    let A_phis = derive_phis_from_x(x);
+) -> Result<[EndoMacKey<g1::Config, Affine<g1::Config>>; KAPPA_A], GarbleError> {
+    let A_phis = derive_phis_from_x(x)?;
 
     // Sample A_ks_scalar directly into array
     let mut A_ks_scalar = [Fr::ZERO; KAPPA_A];
@@ -124,7 +127,7 @@ pub(crate) fn a_ec_mac_key(
     }
     // This unwrap cannot fail because `A_phis`, `A_ks_scalar`, `A_ks` are
     // all fixed-size arrays of length `KAPPA_A`.
-    A_mac_key.try_into().unwrap_or_else(|_| panic!())
+    Ok(A_mac_key.try_into().unwrap_or_else(|_| panic!()))
 }
 
 pub(crate) fn b_mac_key(
@@ -203,7 +206,7 @@ fn test_derive_phis_from_x() {
         .chain(glv_corners)
         .chain((0..200).map(|_| Fr::rand(&mut rng)))
     {
-        let phis = derive_phis_from_x(x);
+        let phis = derive_phis_from_x(x).unwrap();
         if !matches!(phis[KAPPA_A - 1], EndoScalar::NegInf(_)) {
             hit_max_step = true;
         }

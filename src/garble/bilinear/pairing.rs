@@ -147,7 +147,7 @@ fn test_pairing_circuit() {
 
         // Sample x uniformly at random
         let x = Fr::rand(&mut rng);
-        let a_ec_mac_key = a_ec_mac_key(&mut rng, x);
+        let a_ec_mac_key = a_ec_mac_key(&mut rng, x).unwrap();
         let (b_ddh_mac_key, _) = b_mac_key(&mut rng, x, *rs);
 
         let input = InputMac::random_input(&mut rng);

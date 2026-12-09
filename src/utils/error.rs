@@ -16,6 +16,8 @@ pub enum GarbleError {
     MissingKScalar(&'static str),
     #[error("The verifier key's pairing constant is zero.")]
     DegenerateVerifierKey,
+    #[error("Scalar GLV recoding did not terminate within KAPPA_A steps.")]
+    ScalarRecodingOverflow,
     #[error(transparent)]
     Nonce(#[from] NonceError),
 }
